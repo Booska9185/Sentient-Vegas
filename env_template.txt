@@ -1,0 +1,87 @@
+# ==============================================================================
+# Sentient New Vegas 1.0 - Environment Configuration (.env)
+# ==============================================================================
+# The launcher copies this file to '.env' in your Fallout New Vegas folder on first start.
+# You can also edit every setting live from the Web Control Panel at:
+#   http://127.0.0.1:50008
+#
+# Providers:
+#   1. Local model (Default): LM Studio / llama.cpp server, Ollama, KoboldCpp
+#   2. Google Gemini (cloud option)
+#   3. OpenRouter (cloud option)
+# Only the provider selected by API_PROVIDER is used (no silent cloud fallback).
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. LOCAL MODEL (Default)
+# Start your local server first. LM Studio: http://127.0.0.1:1234/v1
+# Ollama: http://127.0.0.1:11434/v1. Use 127.0.0.1 rather than localhost.
+# ------------------------------------------------------------------------------
+API_PROVIDER=local
+LOCAL_LLM_URL=http://127.0.0.1:1234/v1
+LOCAL_LLM_MODEL=google/gemma-4-12b-qat
+LOCAL_LLM_API_KEY=lm-studio
+
+# ------------------------------------------------------------------------------
+# 2. GOOGLE GEMINI (cloud option)
+# Get a key at: https://aistudio.google.com/   To use: set API_PROVIDER=gemini.
+# ------------------------------------------------------------------------------
+GEMINI_API_KEY=YOUR_GEMINI_API_KEY_HERE
+PRIMARY_MODEL=gemini-3.1-flash-lite
+FALLBACK_MODEL=gemini-3.1-flash-lite
+LIGHTWEIGHT_MODEL=google/gemma-4-12b-qat
+
+# ------------------------------------------------------------------------------
+# 3. OPENROUTER (cloud option)
+# Get a key at: https://openrouter.ai/keys   To use: set API_PROVIDER=openrouter.
+# ------------------------------------------------------------------------------
+# OPENROUTER_API_KEY=sk-or-v1-YOUR_KEY_HERE
+# OPENROUTER_MODEL=anthropic/claude-3.5-sonnet
+
+# ==============================================================================
+# 4. MICROPHONE, VOICE & AMBIENT LIFE
+# ==============================================================================
+# Sentient New Vegas is played with a microphone: F7 -> whisper-server -> NPC reply.
+# NPC voices are cloned from YOUR game's own voice files (tools\voice-clone\setup_voice.py).
+# Set VOICE_OUTPUT_ENABLED=false to play with subtitles only.
+MIC_ENABLED=true
+VOICE_OUTPUT_ENABLED=true
+AMBIENT_BARKS_ENABLED=true
+WHISPER_SERVER_URL=http://127.0.0.1:8080
+WHISPER_LANGUAGE=en
+XTTS_SERVICE_URL=http://127.0.0.1:8021
+XTTS_LANGUAGE=en
+XTTS_ENABLE_LIP_SYNC=true
+
+# ==============================================================================
+# 5. HOTKEYS
+# ==============================================================================
+# Function keys avoid New Vegas's own controls. V is VATS and can never be the microphone.
+HOTKEY_TALK=F6
+MICROPHONE_HOTKEY=F7
+HOTKEY_LISTEN=F8
+HOTKEY_DESCRIBE=F10
+HOTKEY_ACCEPT=Y
+HOTKEY_DECLINE=N
+
+# ==============================================================================
+# 6. GAMEPLAY (also in the Control Panel's Settings page)
+# ==============================================================================
+# open = keep talking to your partner (or say a name); look = whoever is under the crosshair.
+MIC_TARGET_MODE=open
+MIC_READY_ICON=true
+SHOW_ACTIVE_NPC_NAME=true
+# Give generic troopers, settlers, robots and creatures their own lore-friendly names.
+GENERATED_NAMES_ENABLED=true
+# all / sentient (robots, super mutants and unique talkers only) / none
+CREATURE_SPEECH=all
+VOICE_SPEED=1.15
+# NPCs answer in this language (English, Russian, German, French, Polish...).
+# Also set WHISPER_LANGUAGE and XTTS_LANGUAGE above to the matching code (e.g. de).
+AI_REPLY_LANGUAGE=English
+
+# ==============================================================================
+# 7. CONTROL PANEL & TROUBLESHOOTING
+# ==============================================================================
+WEB_PANEL_PORT=50008
+SENTIENT_DEBUG=0

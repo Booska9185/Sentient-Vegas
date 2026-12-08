@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.env
+*.log
+build/
+build-release/
+Data/NVSE/Plugins/
+Data/FOSE/Plugins/

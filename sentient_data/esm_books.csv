@@ -1,0 +1,21 @@
+source_esm,book_id,title,weight,value,is_scroll,skill_id,script_id,text_length
+FalloutNV.esm,BookSkillSurvival,Wasteland Survival Guide,,,0,,,234
+FalloutNV.esm,MS03SurvivalGuideBookItem,Wasteland Survival Guide,,,0,,,317
+FalloutNV.esm,FFUndeworldParadiseLostBook,Paradise Lost,,,0,,,284
+FalloutNV.esm,BabyBookStatic,You're SPECIAL!,,,0,,,196
+FalloutNV.esm,BookSkillExplosives,Duck and Cover!,,,0,,,296
+FalloutNV.esm,BookSkillBigGuns,U.S. Army: 30 Handy Flamethrower Recipes,,,0,,,342
+FalloutNV.esm,BookSkillLockpicking,Tumblers Today,,,0,,,290
+FalloutNV.esm,BookSkillSneak,Chinese Army: Spec. Ops. Training Manual,,,0,,,342
+FalloutNV.esm,BookSkillSpeech,"Lying, Congressional Style",,,0,,,304
+FalloutNV.esm,BookSkillMedicine,D.C. Journal of Internal Medicine,,,0,,,325
+FalloutNV.esm,BookSkillBarter,Tales of a Junktown Jerky Vendor,,,0,,,320
+FalloutNV.esm,BookSkillEnergyWeapons,Nikola Tesla and You,,,0,,,298
+FalloutNV.esm,BookSkillMelee,Grognak the Barbarian,,,0,,,293
+FalloutNV.esm,BookSkillUnarmed,Pugilism Illustrated,,,0,,,299
+FalloutNV.esm,BookSkillGuns,Guns and Bullets,,,0,,,288
+FalloutNV.esm,BookSkillRepair,Dean's Electronics,,,0,,,300
+FalloutNV.esm,BookSkillScience,Big Book of Science,,,0,,,295
+FalloutNV.esm,MS03GuideManuscript,Survival Guide Manuscript,,,0,,,142
+FalloutNV.esm,MS03ScienceBook,Big Book of Science,,,0,,,290
+FalloutNV.esm,MS03MotivationalBook,Motivational Secrets of the Stars,,,0,,,239

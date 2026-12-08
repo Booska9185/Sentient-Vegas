@@ -1,0 +1,28 @@
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
+  <moduleName>Sentient Vegas</moduleName>
+  <requiredInstallFiles>
+    <folder source="Data" destination="" priority="0"/>
+    <folder source="sentient_core" destination="sentient_core" priority="0"/>
+    <folder source="sentient_data" destination="sentient_data" priority="0"/>
+    <folder source="voice_core" destination="voice_core" priority="0"/>
+    <folder source="fallout3_adapters" destination="fallout3_adapters" priority="0"/>
+    <folder source="tools" destination="tools" priority="0"/>
+    <file source="main.py" destination="main.py" priority="0"/>
+    <file source="game_ipc.py" destination="game_ipc.py" priority="0"/>
+    <file source="game_memory.py" destination="game_memory.py" priority="0"/>
+    <file source="prompt_generator.py" destination="prompt_generator.py" priority="0"/>
+    <file source="voice_adapter.py" destination="voice_adapter.py" priority="0"/>
+    <file source="fnv_lip.py" destination="fnv_lip.py" priority="0"/>
+    <file source="fnv_target_descriptor.py" destination="fnv_target_descriptor.py" priority="0"/>
+    <file source="fo3_lip.py" destination="fo3_lip.py" priority="0"/>
+    <file source="sentient_components.py" destination="sentient_components.py" priority="0"/>
+    <file source="env_template.txt" destination="env_template.txt" priority="0"/>
+    <file source="README_INSTALL.txt" destination="README_INSTALL.txt" priority="0"/>
+    <file source="RELEASE_NOTES.txt" destination="RELEASE_NOTES.txt" priority="0"/>
+    <file source="VERSION.txt" destination="VERSION.txt" priority="0"/>
+    <file source="package.json" destination="package.json" priority="0"/>
+    <file source="release_manifest.json" destination="release_manifest.json" priority="0"/>
+    <file source="sentient_newvegas_setup.pyw" destination="sentient_newvegas_setup.pyw" priority="0"/>
+    <file source="sentient_newvegas_launcher.pyw" destination="sentient_newvegas_launcher.pyw" priority="0"/>
+  </requiredInstallFiles>
+</config>
