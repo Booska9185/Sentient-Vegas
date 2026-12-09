@@ -190,7 +190,6 @@ def default_lip_cache_dirs(game_root: Path | None = None) -> list[Path]:
     if game_root is not None:
         dirs.append(game_root / "Data" / "OBSE" / "Plugins" / "OblivionAIChat" / "lip")
     # The neural model was trained on vanilla FaceGen tracks; Fallout 3 uses the same 33-channel format.
-    dirs.append(Path(r"C:\BETHESDA MODDING\Oblivion\Data\OBSE\Plugins\OblivionAIChat\lip"))
     docs = Path.home() / "Documents" / "My Games" / "Oblivion"
     dirs.append(docs / "OblivionAIChat" / "lip")
     dirs.append(docs / "LivingCyrodiil" / "cache" / "lip")

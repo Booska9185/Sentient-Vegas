@@ -70,6 +70,8 @@ def _skip_base(edid: str) -> bool:
     return bool(edid) and bool(SKIP_RE.search(edid))
 LOCAL_R = 2                         # local map: the player's cell and two cells around it (5 x 5)
 SEEN_REACH = 9000.0                 # a marker counts as found once the player has been this close (about 2 cells)
+GROUND_DETAIL_SIZE = 512
+GROUND_DETAIL_CACHE_TILES = 12
 FLAG_COMPRESSED = 0x00040000
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
@@ -610,9 +612,9 @@ NIF_SKIP_NAME = re.compile(r"editormarker|collision|^marker|occlu|fog", re.I)
 SHAPE_RES = 112         # cells across the longest side of an outline
 SHAPE_MIN_CELL = 8.0    # finest outline cell, in game units
 SHAPE_MAX_TRIS = 120000
-SHAPE_CACHE_VERSION = 4  # 4: real meshes ("m")
+SHAPE_CACHE_VERSION = 6  # Read the vertex-color flag before UVs
 DEFAULT_LAND_TEXTURE = 'landscape\\DirtWasteland01.dds'  # what the engine paints where a LAND quadrant names no texture
-TERRAIN_COLOR_VERSION = 1
+TERRAIN_COLOR_VERSION = 2
 
 
 def model_path(raw: str) -> str:
@@ -700,6 +702,7 @@ class _Nif:
     def triangles(self, spans=None) -> list[tuple[float, ...]]:
         """Every visible triangle as (x1, y1, z1, x2, y2, z2, x3, y3, z3) in model space."""
         out: list[tuple[float, ...]] = []
+        self._corner_uv = []
         if not self.blocks:
             return out
         ident = ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 1.0)
@@ -713,7 +716,10 @@ class _Nif:
             typ, p, size = self.blocks[i]
             if typ not in NIF_NODES and typ not in NIF_SHAPES:
                 continue
-            name, flags, t, q = self._av(p)
+            try:
+                name, flags, t, q = self._av(p)
+            except (struct.error, IndexError, ValueError, OverflowError):
+                continue
             if flags & 1 or NIF_SKIP_NAME.search(name):   # hidden, or editor/collision helpers
                 continue
             if root:   # the root's own placement is replaced by the reference's
@@ -724,16 +730,24 @@ class _Nif:
                 T2 = tuple(S * (lt[0] * R[b] + lt[1] * R[3 + b] + lt[2] * R[6 + b]) + T[b] for b in range(3))
                 S2 = S * ls
             if typ in NIF_NODES:
-                (nc,) = struct.unpack_from("<I", self.d, q)
-                for c in struct.unpack_from("<%di" % nc, self.d, q + 4):
+                try:
+                    (nc,) = struct.unpack_from("<I", self.d, q)
+                    kids = struct.unpack_from("<%di" % nc, self.d, q + 4) if 0 < nc <= 65535 else ()
+                except (struct.error, IndexError, ValueError, OverflowError):
+                    continue
+                for c in kids:
                     if c >= 0:
                         stack.append((c, (R2, T2, S2), False))
                 continue
-            (data_ref,) = struct.unpack_from("<i", self.d, q)
-            geo = self._geometry(data_ref)
+            try:
+                (data_ref,) = struct.unpack_from("<i", self.d, q)
+                geo = self._geometry(data_ref)
+            except (struct.error, IndexError, ValueError, OverflowError):
+                continue
             if not geo:
                 continue
-            verts, tris = geo
+            verts, tris = geo[0], geo[1]
+            uv = geo[2] if len(geo) > 2 else None
             r = R2
             pts = []
             for k in range(0, len(verts), 3):
@@ -747,6 +761,10 @@ class _Nif:
                 a, b, c = tris[k], tris[k + 1], tris[k + 2]
                 if a < n and b < n and c < n and a != b and b != c and a != c:
                     out.append(pts[a] + pts[b] + pts[c])
+                    if uv and 2 * a + 1 < len(uv) and 2 * b + 1 < len(uv) and 2 * c + 1 < len(uv):
+                        self._corner_uv.append((uv[2 * a], uv[2 * a + 1], uv[2 * b], uv[2 * b + 1], uv[2 * c], uv[2 * c + 1]))
+                    else:
+                        self._corner_uv.append(None)
             if spans is not None and len(out) > first:
                 spans.append((i, first, len(out)))  # which shape block made these triangles
             if len(out) > SHAPE_MAX_TRIS:
@@ -756,12 +774,12 @@ class _Nif:
     def block_types(self) -> list[str]:
         return [b[0] for b in self.blocks]
 
-    def texture_of(self, i: int) -> Optional[str]:
+    def texture_of(self, i: int, slot: int = 0) -> Optional[str]:
         """The texture or material a block names (the map colours each part by it)."""
         typ, p, size = self.blocks[i]
-        return nif_block_texture(self.d, typ, p, p + size, self.strings)
+        return nif_block_texture(self.d, typ, p, p + size, self.strings, slot=slot)
 
-    def _geometry(self, i: int) -> Optional[tuple[tuple[float, ...], tuple[int, ...]]]:
+    def _geometry(self, i: int) -> Optional[tuple[tuple[float, ...], tuple[int, ...], Optional[tuple[float, ...]]]]:
         if not 0 <= i < len(self.blocks):
             return None
         typ, p, size = self.blocks[i]
@@ -783,10 +801,13 @@ class _Nif:
         if d[p]:                                      # normals (+ tangent space)
             p += 12 * nv + (24 * nv if flags & 4096 else 0)
         p += 1 + 16
-        if d[p]:                                      # vertex colours
-            p += 16 * nv
-        p += 1
-        p += 8 * nv * ((flags & 1) if self.bsver else (flags & 63))
+        p += 1 + (16 * nv if d[p] else 0)              # vertex colors flag and optional values
+        # 20.2 NIFs store UV presence in the flags. The UV array follows the colors directly.
+        sets = (flags & 1) if self.bsver else (flags & 63)
+        uv = None
+        if sets and p + 8 * nv * sets <= end:
+            uv = struct.unpack_from("<%df" % (2 * nv), d, p)
+        p += 8 * nv * sets
         p += 2 + 4                                    # consistency, additional data
         (ntri,) = struct.unpack_from("<H", d, p)
         p += 2
@@ -794,8 +815,8 @@ class _Nif:
             npts, has = struct.unpack_from("<IB", d, p)
             p += 5
             if has and npts == 3 * ntri and p + 6 * ntri <= end:
-                return verts, struct.unpack_from("<%dH" % (3 * ntri), d, p)
-            return verts, self._tris_from_end(start + 13 + 12 * nv, end)
+                return verts, struct.unpack_from("<%dH" % (3 * ntri), d, p), uv
+            return verts, self._tris_from_end(start + 13 + 12 * nv, end), uv
         (ns,) = struct.unpack_from("<H", d, p)
         p += 2
         lens = struct.unpack_from("<%dH" % ns, d, p)
@@ -812,7 +833,7 @@ class _Nif:
             for k in range(ln - 2):
                 a, b, c = (s[k], s[k + 1], s[k + 2]) if k % 2 == 0 else (s[k + 1], s[k], s[k + 2])
                 tris += (a, b, c)
-        return verts, tuple(tris)
+        return verts, tuple(tris), uv
 
     def _tris_from_end(self, lo: int, end: int) -> tuple[int, ...]:
         """Fallback when an unexpected field moved things: the list sits just before the match groups (usually none)."""
@@ -1010,6 +1031,9 @@ class LiveMap:
         self.state = "idle"
         self._terrain_cache: dict[int, bytes] = {}
         self._local_cache: dict[tuple, dict[str, Any]] = {}
+        self._land_paint: dict[tuple, bytes] = {}
+        self._ground_paint: dict[tuple, bytes] = {}
+        self._ground_paint_lock = threading.Lock()
         self._last_exterior: Optional[dict[str, Any]] = None
         self._seen: dict[str, dict[str, list[str]]] = {}
         self._seen_path: Optional[Path] = None
@@ -1050,6 +1074,17 @@ class LiveMap:
             kind, value = entry
             path = value if kind == "icon" else idx.txst.get(value, "")
         return tex.color(path or DEFAULT_LAND_TEXTURE)
+
+    def _ltex_image(self, fid: Optional[int]):
+        idx, tex = self._index, self._texture_colors()
+        if tex is None or idx is None:
+            return None
+        entry = idx.ltex.get(fid) if fid is not None else None
+        path = ""
+        if entry is not None:
+            kind, value = entry
+            path = value if kind == "icon" else idx.txst.get(value, "")
+        return tex.image(path or DEFAULT_LAND_TEXTURE)
 
     def _land_colors(self, fields: Optional[dict]) -> Optional[Tes4LandColors]:
         return Tes4LandColors(fields, self._ltex_rgb) if fields else None
@@ -1350,8 +1385,10 @@ class LiveMap:
         default_water = float(w.get("water_height", -1e9))
         water: list[float] = []
         roads: list[list[float]] = []
-        color_per = min(per, 16)
-        color_step = (GRID - 1) // color_per
+        color_per = 48
+        while color_per > 12 and max(ncx, ncy) * color_per > 2400:
+            color_per //= 2
+        color_step = max(1, (GRID - 1) // color_per)
         color_w = ncx * color_per
         rgb = bytearray(color_w * ncy * color_per * 3)
         cells = idx.world_cells.get(wid, {})
@@ -1377,10 +1414,15 @@ class LiveMap:
                 shades = self._land_colors(fields[0]) if fields else None
                 if shades is not None:
                     cy0 = (maxy - gy) * color_per
-                    for r in range(color_per):
-                        at = ((cy0 + r) * color_w + (gx - minx) * color_per) * 3
-                        rgb[at:at + color_per * 3] = land_rgb_grid(shades, [(color_per - 1 - r) * color_step],
-                                                                   range(0, color_per * color_step, color_step))
+                    try:
+                        detail = shades.paint(self._ltex_image, color_per, gx, gy)
+                    except Exception:
+                        detail = b""
+                    if len(detail) == color_per * color_per * 3:
+                        for r in range(color_per):
+                            src = (color_per - 1 - r) * color_per * 3
+                            at = ((cy0 + r) * color_w + (gx - minx) * color_per) * 3
+                            rgb[at:at + color_per * 3] = detail[src:src + color_per * 3]
                 ox = (gx - minx) * per
                 oy = (maxy - gy) * per  # north row first
                 for r in range(per):
@@ -1465,6 +1507,12 @@ class LiveMap:
                         shades = self._land_colors(fields[0]) if fields else None
                         if shades is not None:
                             entry["rgb"] = base64.b64encode(land_rgb_grid(shades, range(GRID), range(GRID))).decode("ascii")
+                            try:
+                                detail = self._painted_land(shades, 128, cx, cy, wid)
+                                entry["tex"] = base64.b64encode(detail).decode("ascii")
+                                entry["tex_n"] = 128
+                            except Exception:
+                                pass
                         lands.append(entry)
             x0, y0 = (gx - LOCAL_R) * CELL, (gy - LOCAL_R) * CELL
             x1, y1 = (gx + LOCAL_R + 1) * CELL, (gy + LOCAL_R + 1) * CELL
@@ -1473,8 +1521,66 @@ class LiveMap:
                     refs[rid] = r
             hit = self._objects(refs, (x0, y0, x1, y1))
             hit.update(mode="exterior", known=True, world=f"{wid:08X}", cell=[gx, gy], radius=LOCAL_R, lands=lands, grid=GRID, cell_size=CELL,
+                       ground_detail_n=GROUND_DETAIL_SIZE,
                        markers=[m for m in self.markers(wid) if x0 - CELL <= m["x"] < x1 + CELL and y0 - CELL <= m["y"] < y1 + CELL])
             self._remember(key, hit)
+        return hit
+
+    def ground_tile(self, pose: dict[str, Any], world: str, gx: int, gy: int) -> Optional[bytes]:
+        """Paint detail for a LAND cell currently available in the exterior local map."""
+        idx = self._index
+        wid = self._hex_id(world)
+        if idx is None or wid is None or pose.get("interior") or self._world_for(pose) != wid:
+            return None
+        try:
+            px = math.floor(float(pose["x"]) / CELL)
+            py = math.floor(float(pose["y"]) / CELL)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if abs(gx - px) > LOCAL_R or abs(gy - py) > LOCAL_R:
+            return None
+        groups = idx.world_cells.get(wid, {}).get((gx, gy))
+        if not groups:
+            return None
+        fields: list = []
+        _, land = idx.cell_refs(groups, fields)
+        if not land or not fields:
+            return None
+        shades = self._land_colors(fields[0])
+        if shades is None:
+            return None
+        return self._painted_land(shades, GROUND_DETAIL_SIZE, gx, gy, wid)
+
+    def _painted_land(self, shades, size: int, gx: int, gy: int, wid: int) -> bytes:
+        """A cell's ground picture. Painted once and kept, so walking back does not bake it again."""
+        key = (wid, gx, gy, size)
+        if size == GROUND_DETAIL_SIZE:
+            # A separate cache and lock keep detail bakes independent of the coarse local map and model worker.
+            with self._ground_paint_lock:
+                hit = self._ground_paint.pop(key, None)
+                if hit is None:
+                    hit = shades.paint(self._ltex_image, size, gx, gy)
+                    if len(self._ground_paint) >= GROUND_DETAIL_CACHE_TILES:
+                        self._ground_paint.pop(next(iter(self._ground_paint)))
+                self._ground_paint[key] = hit
+                return hit
+        hit = self._land_paint.get(key)
+        if hit is not None:
+            return hit
+        path = self.cache_dir / f"land_{wid:08X}_{gx}_{gy}_{size}.bin" if self.cache_dir else None
+        if path and path.is_file() and path.stat().st_size == size * size * 3:
+            hit = path.read_bytes()
+        else:
+            hit = shades.paint(self._ltex_image, size, gx, gy)
+            if path:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(hit)
+                except OSError:
+                    pass
+        if len(self._land_paint) > 500:
+            self._land_paint.clear()
+        self._land_paint[key] = hit
         return hit
 
     def _remember(self, key: tuple, value: dict[str, Any]) -> None:

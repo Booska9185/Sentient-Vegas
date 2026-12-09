@@ -526,10 +526,7 @@ def _merge_actor_telemetry(base: Mapping[str, Any], extra: Mapping[str, Any]) ->
     return merged
 
 
-# NPCs standing together talk to each other; a solo bark is for when nobody is in a group. With a group in earshot
-# a bark is only a rare breather, from a bystander outside every group (the user, 2026-12-07: "it should almost
-# never do ambient barks when NPCs are in groups"). A bark speaker must be in earshot (the plugin's overhear range).
-BARK_BREATHER_CONVERSATIONS = 6
+# A solo remark is available only in the absence of a group in earshot.
 BARK_MAX_UNITS = 1200.0
 
 
@@ -540,10 +537,9 @@ def _collect_bark_candidates(
     current_key: tuple[str, ...],
     recent_bark_ids: Sequence[str],
 ) -> list[dict[str, Any]]:
+    if len(primary_group) >= 2 or any(len(group) >= 2 for group in valid_groups):
+        return []
     by_id: dict[str, dict[str, Any]] = {}
-    grouped = {_npc_id_key(p) for g in valid_groups if len(g) >= 2 for p in g}
-    if len(primary_group) >= 2:
-        grouped.update(_npc_id_key(p) for p in primary_group)
 
     def _add_actor(raw: Any) -> None:
         if not _is_valid_listen_actor(raw):
@@ -552,8 +548,6 @@ def _collect_bark_candidates(
         if etype in ("door", "container", "activator", "static", "item", "weapon", "armor", "book"):
             return
         eid = _npc_id_key(raw)
-        if eid in grouped:
-            return  # standing in a group: they talk with the group, not to themselves
         if BARK_MAX_UNITS < _actor_distance(raw) < 99990.0:
             return  # out of earshot
         if eid in by_id:
@@ -698,7 +692,6 @@ def choose_listen_scene(
     last_group_key: tuple[str, ...] = state["last_group_key"]
     last_mode: str = state["last_mode"]
     state_rounds: int = state["consecutive_rounds"]
-    conversations_since_last_bark: int = state["conversations_since_last_bark"]
     recent_groups: list[tuple[str, ...]] = state["recent_groups"]
     recent_beats: list[str] = state["recent_beats"]
     recent_bark_ids: list[str] = state["recent_bark_ids"]
@@ -833,33 +826,6 @@ def choose_listen_scene(
                 "bark_actor": None,
                 "is_continue": False,
                 "scene_round": 1,
-                "dm_beat": beat,
-                "dm_source": "deterministic",
-            }
-
-        # No hard 2-round cutoff if no better group exists: allow continuing with fresh escalation,
-        # or give an outside bystander NPC a brief breather bark after 3+ consecutive rounds/conversations.
-        outside_barks = [b for b in bark_candidates if _npc_id_key(b) not in set(current_key)]
-        if (prior_rounds >= 6 or conversations_since_last_bark >= 6) and not is_radiant and outside_barks:
-            actor = outside_barks[0]
-            beat, btag = _pick_fresh_beat(_BARK_FALLBACK_CUES, recent_beats, turn_counter)
-            _commit_listen_scene_state(
-                world_id,
-                mode="bark",
-                scene_action="bark",
-                chosen_group=(),
-                bark_actor=actor,
-                scene_round=0,
-                beat_tag=btag,
-            )
-            return {
-                "mode": "bark",
-                "scene_action": "bark",
-                "participants": [],
-                "fallback_participants": (primary_group if len(primary_group) >= 2 else valid_groups[0])[:5],
-                "bark_actor": actor,
-                "is_continue": False,
-                "scene_round": 0,
                 "dm_beat": beat,
                 "dm_source": "deterministic",
             }
@@ -1074,7 +1040,6 @@ def direct_listen_scene(
     last_group_key: tuple[str, ...] = state["last_group_key"]
     last_mode: str = state["last_mode"]
     state_rounds: int = state["consecutive_rounds"]
-    conversations_since_last_bark: int = state["conversations_since_last_bark"]
     recent_groups: list[tuple[str, ...]] = state["recent_groups"]
     recent_bark_ids: list[str] = state["recent_bark_ids"]
 
@@ -1098,8 +1063,6 @@ def direct_listen_scene(
     bark_candidates = _collect_bark_candidates(
         primary_group, valid_groups, nearby_entities, current_key, recent_bark_ids
     )
-    if valid_groups and conversations_since_last_bark < BARK_BREATHER_CONVERSATIONS:
-        bark_candidates = []  # a group is in earshot: it talks, nobody barks
     if not valid_groups and not bark_candidates:
         return _scene_director_error("no eligible speakers nearby")
 
@@ -1168,12 +1131,6 @@ def direct_listen_scene(
     else:
         briefing.append("Scene State: Fresh listen start (a group in earshot has a conversation; with no group, one NPC makes a crisp passing remark or private self-mutter).")
 
-    if not is_radiant and bark_candidates and valid_groups:
-        briefing.append(
-            f"Pacing Signal: {conversations_since_last_bark} group conversations in a row. A bystander outside the groups may make ONE brief "
-            "passing remark ('bark') now if it really fits, but a group conversation is still the default."
-        )
-
     if transcript_lines and (is_continue or (current_key and current_key == last_group_key)):
         briefing.append("Recent Spoken Transcript (judge momentum vs staleness):\n" + "\n".join(f"  {ln}" for ln in transcript_lines))
 
@@ -1236,8 +1193,7 @@ def direct_listen_scene(
         "choose 'switch_group' with that group_index and give a vivid, specific opening situation grounded in their real lives in the Mojave Wasteland. "
         + (
             "NPCs standing together in a group talk to each other: whenever a Candidate NPC Group exists, choose 'continue' or 'switch_group'. "
-            "A solo 'bark' (a brief passing remark or private self-mutter, with an exact npc_id from the eligible list) is for when no 2+ group exists, "
-            "or, rarely, for a bystander outside every group when the Pacing Signal allows it. "
+            "A solo 'bark' (a brief passing remark or private self-mutter, with an exact npc_id from the eligible list) is for when no group exists. "
             if (not is_radiant and bark_candidates)
             else "Do NOT choose 'bark': play a group conversation. "
         )

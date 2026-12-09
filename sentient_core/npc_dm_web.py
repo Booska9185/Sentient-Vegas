@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import npc_mind
 
+MAX_POST_BODY_BYTES = 1_048_576
+
 
 def _send(handler: Any, status: int, ctype: str, body: bytes) -> None:
     handler.send_response(status)
@@ -52,7 +54,17 @@ def handle(handler: Any, method: str) -> bool:
         qs = parse_qs(parts.query)
         body: dict[str, Any] = {}
         if method == "POST":
-            n = int(handler.headers.get("Content-Length", "0") or 0)
+            try:
+                n = int(handler.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                _json(handler, {"error": "Invalid Content-Length"}, 400)
+                return True
+            if n < 0:
+                _json(handler, {"error": "Invalid Content-Length"}, 400)
+                return True
+            if n > MAX_POST_BODY_BYTES:
+                _json(handler, {"error": "Request body too large"}, 413)
+                return True
             raw = handler.rfile.read(n) if n > 0 else b""
             body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
         name = path[len("/api/npc-dm/"):]

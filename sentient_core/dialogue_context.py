@@ -1098,7 +1098,8 @@ LISTEN_MULTI_RULES: Tuple[str, ...] = (
     "- Format: Write a complete scene of six spoken lines in the exact format 'Speaker Name: spoken line', "
     "one speaker per line. If continuing a partially written scene, output only the requested remaining lines. "
     "Develop the exchange before ending it on the final line.",
-    "- Subtitles: Keep every sentence under 16 words (1 to 2 short sentences per line) so HUD subtitles never clip.",
+    "- Dialogue length: Let the exchange develop. Each line should normally contain 2 natural sentences and about 18-35 words total; use one short sentence only for a deliberate interruption, a blunt character, or a tense beat.",
+    "- Subtitles: Keep each sentence under about 28 words and each line under about 260 characters so subtitles and voice remain clean.",
     "- Pure speech only: No stage directions, no *actions* or sound effects, no narrator commentary, "
     "no [TAGS], and no generic weather filler.",
     "- Strict grounding: ONLY the listed participants are present and allowed to speak. Never invent "
@@ -1121,8 +1122,9 @@ LISTEN_MULTI_RULES: Tuple[str, ...] = (
 LISTEN_SOLO_RULES: Tuple[str, ...] = (
     "You write a brief private mutter by one resident of the Mojave Wasteland "
     "(Fallout: New Vegas).",
-    "- Format: Output ONLY 1 to 2 spoken lines in the exact format 'Speaker Name: spoken line'.",
-    "- Subtitles: Keep every sentence under 16 words so HUD subtitles never clip.",
+    "- Format: Output EXACTLY 2 spoken lines in the exact format 'Speaker Name: spoken line'; both lines must be spoken by the listed resident.",
+    "- Dialogue length: Make the two-line mutter a complete thought totaling about 30-55 words. Include a concrete observation, feeling, worry, plan, or consequence; never output a slogan, greeting, or isolated one-liner.",
+    "- Subtitles: Keep each sentence under about 28 words and each line under about 260 characters so subtitles and voice remain clean.",
     "- Pure speech only: No stage directions, no *actions* or sound effects, no narrator commentary, "
     "no [TAGS], and no generic weather filler.",
     "- Expressive delivery: Put genuine mood into spoken phrasing, contractions, and expressive punctuation "

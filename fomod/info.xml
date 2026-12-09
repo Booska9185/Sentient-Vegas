@@ -2,6 +2,6 @@
 <fomod>
   <Name>Sentient Vegas</Name>
   <Author>Sentient</Author>
-  <Version MachineVersion="1.1.2">1.1.2</Version>
+  <Version MachineVersion="2.0">2.0</Version>
   <Description>Living-world AI for Fallout New Vegas 1.4.0.525. Requires xNVSE 6.x. One-click install places FalloutNVAIChat.dll in Data\NVSE\Plugins.</Description>
 </fomod>

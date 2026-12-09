@@ -56,6 +56,7 @@ DEFAULT_HOTKEYS = {
 }
 
 UNSAFE_GAMEPLAY_HOTKEYS = frozenset({"V"})
+MAX_POST_BODY_BYTES = 1_048_576
 
 
 def _normalize_hotkey(raw: object, default: str) -> str:
@@ -175,6 +176,10 @@ class ControlPanelBackend:
             return {"status": lm.status()}
         pose = self._live_pose().get("pose") or {}
         return lm.local_view(pose) or {"mode": "none"}
+
+    def get_map_ground(self, world: str, gx: int, gy: int) -> Optional[bytes]:
+        pose = self._live_pose().get("pose") or {}
+        return self.live_map.ground_tile(pose, world, gx, gy)
 
     @property
     def config_dir(self) -> Path:
@@ -1064,6 +1069,30 @@ class ControlPanelBackend:
         organic = [q for q in organic if isinstance(q, dict)] if isinstance(organic, list) else []
         return {"world_id": wid, "journal": character.get("active_quests") or [], "organic": organic}
 
+    def queue_quick_chat(self, text: str) -> dict[str, Any]:
+        """Queue a player-spoken chat line for the NVSE plugin to deliver in-game."""
+        clean = str(text or "").strip().replace("\r", " ").replace("\n", " ")
+        if not clean:
+            raise ValueError("Chat message cannot be empty")
+        sentient_dir = self.root / "Data" / "NVSE" / "Plugins" / "Sentient"
+        sentient_dir.mkdir(parents=True, exist_ok=True)
+        target = sentient_dir / "pending_chat.json"
+        tmp = sentient_dir / "pending_chat.tmp"
+        payload = json.dumps(
+            {"text": clean, "queued_at": datetime.now(timezone.utc).isoformat()},
+            ensure_ascii=False,
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+        return {"status": "queued", "text": clean, "message": "Sent to Fallout New Vegas."}
+
     def update_quest_status(self, world_id: str, quest_id: str, status: str) -> dict[str, Any]:
         """Mark a Sentient (organic) quest active / completed / failed / abandoned from the panel."""
         wid = _safe_id(world_id or self.active_world_id())
@@ -1875,6 +1904,31 @@ class WebControlPanelServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _validate_post(self) -> bool:
+                origin = self.headers.get("Origin")
+                if origin:
+                    try:
+                        parsed = urlparse(origin)
+                        same_origin = (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+                                       and parsed.netloc.casefold() == self.headers.get("Host", "").casefold())
+                    except ValueError:
+                        same_origin = False
+                    if not same_origin:
+                        self._send_json({"error": "Cross-origin POST rejected"}, status=403)
+                        return False
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._send_json({"error": "Invalid Content-Length"}, status=400)
+                    return False
+                if length < 0:
+                    self._send_json({"error": "Invalid Content-Length"}, status=400)
+                    return False
+                if length > MAX_POST_BODY_BYTES:
+                    self._send_json({"error": "Request body too large"}, status=413)
+                    return False
+                return True
+
             def _read_json(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0:
@@ -1897,7 +1951,11 @@ class WebControlPanelServer:
                         self._send_html(_DASHBOARD_HTML.replace("Fallout 3", "Fallout New Vegas").replace("Capital Wasteland", "the Mojave Wasteland"))
                     elif path.startswith("/asset/"):
                         asset_key = unquote(path[len("/asset/"):]).strip("/")
-                        png = backend.assets.png(asset_key)
+                        key = asset_key.lower()
+                        texture = None
+                        if key.startswith("raw/textures/") and not key.startswith("raw/textures/interface/"):
+                            texture = backend.live_map._texture_colors()
+                        png = backend.assets.png(asset_key, read_texture=texture.read if texture else None)
                         if png is None:
                             self._send_json({"error": "Asset not found"}, status=404)
                         else:
@@ -1938,6 +1996,19 @@ class WebControlPanelServer:
                         ids = [int(v) for v in (qs.get("ids") or [""])[0].split(",") if v.strip().isdigit()][:2000]
                         lm = backend.live_map
                         self._send_json_gz(lm.shapes(ids) if lm.ready() else {"shapes": {}, "pending": len(ids)})
+                    elif path == "/api/map/ground":
+                        world = (qs.get("w") or [""])[0]
+                        try:
+                            gx = int((qs.get("x") or [""])[0])
+                            gy = int((qs.get("y") or [""])[0])
+                        except ValueError:
+                            blob = None
+                        else:
+                            blob = backend.get_map_ground(world, gx, gy)
+                        if blob is None:
+                            self._send_json({"error": "Ground tile unavailable"}, status=404)
+                        else:
+                            self._send_bytes(blob, "application/octet-stream")
                     elif path == "/api/map/terrain":
                         blob = backend.live_map.terrain((qs.get("w") or [""])[0]) if backend.live_map.ready() else None
                         if blob is None:
@@ -1950,13 +2021,17 @@ class WebControlPanelServer:
                     self._send_json({"error": str(exc)}, status=500)
 
             def do_POST(self) -> None:
+                if not self._validate_post():
+                    return
                 if _npc_dm_web is not None and _npc_dm_web.handle(self, "POST"):  # npc-engine: the DM page
                     return
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/")
                 try:
                     body = self._read_json()
-                    if path == "/api/timelines/restore":
+                    if path == "/api/chat":
+                        self._send_json(backend.queue_quick_chat(str(body.get("text") or "")))
+                    elif path == "/api/timelines/restore":
                         res = backend.restore_timeline_branch(
                             world_id=str(body.get("world_id") or ""),
                             checkpoint_name=str(body.get("checkpoint_name") or ""),

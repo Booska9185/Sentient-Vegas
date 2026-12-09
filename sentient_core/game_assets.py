@@ -12,7 +12,7 @@ import struct
 import threading
 import zlib
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 
 class Tes4Bsa:
@@ -323,7 +323,7 @@ class GameAssets:
             return hits[0] if hits else None
         if clean.startswith("raw/"):
             sub = clean[4:].replace("/", "\\").lstrip("\\")
-            if ".." in sub or ":" in sub or not sub.startswith("textures\\interface\\"):
+            if ".." in sub or ":" in sub or not sub.startswith("textures\\"):
                 return None
             return sub
         if clean.startswith("textures\\interface\\"):
@@ -358,16 +358,20 @@ class GameAssets:
                     return cand, data
         return None
 
-    def png(self, key_or_path: str) -> Optional[bytes]:
+    def png(self, key_or_path: str, *, read_texture: Optional[Callable[[str], Optional[bytes]]] = None) -> Optional[bytes]:
         resolved = self.resolve_logical(key_or_path) or str(key_or_path or "").strip().lower()
         if not resolved or ".." in resolved or ":" in resolved:
             return None
+        cache_key = f"map/{resolved}" if read_texture else resolved
         with self._lock:
-            if resolved in self._cache:
-                return self._cache[resolved]
+            if cache_key in self._cache:
+                return self._cache[cache_key]
         result: Optional[bytes] = None
         try:
-            raw = self._read_raw(resolved)
+            if read_texture:
+                raw = next(((name, data) for name in self.candidates(resolved) if (data := read_texture(name))), None)
+            else:
+                raw = self._read_raw(resolved)
             if raw:
                 name, data = raw
                 if name.endswith(".dds"):
@@ -377,14 +381,14 @@ class GameAssets:
                 else:
                     w = h = 0
                     rgba = bytearray()
-                if w and h and w * h <= 2048 * 1024:
+                if w and h and w * h <= 4096 * 4096:
                     result = _encode_png(w, h, rgba)
         except Exception:
             result = None
         with self._lock:
             if len(self._cache) >= self.MAX_CACHE:
                 self._cache.clear()
-            self._cache[resolved] = result
+            self._cache[cache_key] = result
         return result
 
     def find(self, prefix: str, contains: str = "") -> list[str]:
