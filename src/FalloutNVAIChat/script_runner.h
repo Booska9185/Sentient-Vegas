@@ -2,11 +2,13 @@
 // Console script-line executor (FO3 RunLine analogue). Runs when kEnableScriptRunner is true.
 
 #include "common.h"
+#include "engine_types.h"
 
 namespace fnvai {
 
 namespace addr {
 constexpr std::size_t kConsoleScriptContextOff = 0x00; // ConsoleManager::scriptContext, first field (xNVSE GameAPI.h)
+constexpr std::size_t kConsoleScriptObjectRefOff = 0xF0; // Console::RunScriptLine passes its +0xF0 reference
 constexpr std::size_t kTemporaryScriptBytes = 0x54;
 }  // namespace addr
 
@@ -56,8 +58,11 @@ inline bool ScriptRunnerMatches() {
 }
 
 // Same order as the in-game console (FUN_0071b210). Main thread only.
-inline bool RunLine(const char* line) {
+inline bool RunLine(const char* line, ::TESObjectREFR* target = nullptr) {
     if (!line || !*line) {
+        return false;
+    }
+    if (!ScriptRunnerMatches()) {
         return false;
     }
     void* console = ConsoleManager();
@@ -70,7 +75,11 @@ inline bool RunLine(const char* line) {
     reinterpret_cast<ThisCall0>(addr::kScriptCtor)(script, nullptr);
     reinterpret_cast<ThisCall0>(addr::kFormMarkTemporary)(script, nullptr);
     reinterpret_cast<ThisCallText>(addr::kScriptSetText)(script, nullptr, line);
-    const bool ran = reinterpret_cast<ScriptRunFn>(addr::kScriptRun)(script, nullptr, context, 1, nullptr);
+    void* objectRef = target;
+    if (!objectRef) {
+        objectRef = *reinterpret_cast<void**>(static_cast<unsigned char*>(console) + addr::kConsoleScriptObjectRefOff);
+    }
+    const bool ran = reinterpret_cast<ScriptRunFn>(addr::kScriptRun)(script, nullptr, context, 1, objectRef);
     reinterpret_cast<ThisCall0>(addr::kScriptDtor)(script, nullptr);
     return ran;
 }

@@ -151,56 +151,33 @@ def find_mo2_instance(game_root: Path) -> Optional[dict[str, Path]]:
 
 
 def resolve_load_order(game_root: Path) -> tuple[list[tuple[str, Path]], str]:
-    """Active plugins in load order with the file each one resolves to, plus where the order came from."""
-    game_root = Path(game_root).resolve()  # MO2 stores gamePath absolute; a relative root would never match it
-    data = game_root / "Data"
-    search: list[Path] = []
-    plugins_txt: Optional[Path] = None
-    source = "Data folder"
-    mo2 = find_mo2_instance(game_root)
-    if mo2:
-        plugins_txt = mo2["profile"] / "plugins.txt"
-        source = "MO2 profile " + mo2["profile"].name
-        search.append(mo2["overwrite"])
-        try:
-            lines = (mo2["profile"] / "modlist.txt").read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
-        for line in lines:  # top of modlist.txt = highest priority
-            if line.startswith("+"):
-                search.append(mo2["mods"] / line[1:].strip())
-    else:
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            plugins_txt = Path(local) / APPDATA_DIR / "plugins.txt"
-            source = "plugins.txt"
-    search.append(data)
-    names: list[str] = []
-    if plugins_txt and plugins_txt.is_file():
-        for line in plugins_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("*"):
-                line = line[1:]
-            names.append(line)
-    if not names:  # no load order file: masters first, then plugins, by modified time
-        found = [p for p in data.glob("*.es[mp]")]
-        found.sort(key=lambda p: (p.suffix.lower() != ".esm", p.stat().st_mtime))
-        names = [p.name for p in found]
-        source = "Data folder (no plugins.txt)"
-    out: list[tuple[str, Path]] = []
-    seen: set[str] = set()
-    for name in names:
-        if name.lower() in seen:
+    """Sentient New Vegas is base-only: require direct engine-selected order, never a discovered MO2 profile."""
+    game_root = Path(game_root).resolve()
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise RuntimeError("New Vegas direct engine LOCALAPPDATA unavailable")
+    plugins_txt = Path(local) / APPDATA_DIR / "plugins.txt"
+    if not plugins_txt.is_file():
+        raise RuntimeError("New Vegas direct engine plugins.txt missing; base-only load order is not attested")
+    names = []
+    for raw in plugins_txt.read_text(encoding="utf-8-sig", errors="strict").splitlines():
+        name = raw.strip()
+        if not name or name.startswith("#"):
             continue
-        for folder in search:
-            f = folder / name
-            if f.is_file():
-                out.append((name, f))
-                seen.add(name.lower())
-                break
-    return out, source
+        if name.startswith("*"):
+            name = name[1:].strip()
+        names.append(name)
+    expected = ["falloutnv.esm", "sentient.esp"]
+    if [name.casefold() for name in names] != expected:
+        raise RuntimeError("New Vegas base-only release requires exactly FalloutNV.esm then Sentient.esp; no DLC, TTW or other plugins")
+    data = game_root / "Data"
+    out = []
+    for name in ("FalloutNV.esm", "Sentient.esp"):
+        path = data / name
+        if not path.is_file():
+            raise RuntimeError(f"New Vegas base-only selected file missing: {name}")
+        out.append((name, path))
+    return out, "New Vegas direct base-only plugins.txt"
 
 
 # --------------------------------------------------------------------------------------------------
@@ -408,8 +385,9 @@ class MapIndex:
                 self.bases.pop(cid, None)
                 self.scol.pop(cid, None)
                 self.models.pop(cid, None)
-            elif bounds and any(bounds):
-                self.bases[cid] = (kind, bounds, edid)
+            elif (bounds and any(bounds)) or (model and kind in ("STAT", "SCOL")):
+                # zero/missing OBND (e.g. FNV's Bison Steve Hotel): kept, bounds read from its mesh when drawn
+                self.bases[cid] = (kind, tuple(bounds) if bounds else (0, 0, 0, 0, 0, 0), edid)
                 if model:
                     self.models[cid] = model
                 else:
@@ -1617,6 +1595,18 @@ class LiveMap:
             if not b:
                 return
             kind, bnd, edid = b
+            if not any(bnd):
+                bnd = self._mesh_bounds(idx.models.get(base, ""))
+                if bnd is None and not idx.scol.get(base):
+                    # AudioMarker and NorthMarker are placed in every cell and have no mesh.
+                    if edid.lower().endswith("marker"):
+                        return
+                    _told = self.__dict__.setdefault("_zero_told", set())
+                    if base not in _told:
+                        _told.add(base)
+                        print(f"[LIVE MAP ERROR] {edid or hex(base)}: zero bounds and no readable mesh; not drawn")
+                    return
+                bnd = bnd or (0, 0, 0, 0, 0, 0)
             parts = idx.scol.get(base)
             if parts and depth < 2:  # a static collection: draw its real parts, not one box around all of them
                 cs, sn = math.cos(rz), math.sin(rz)
@@ -1637,6 +1627,32 @@ class LiveMap:
             if b and b[0] == "DOOR" and r.get("tel"):
                 doors.append({"x": round(r["x"]), "y": round(r["y"]), "z": round(r["z"]), "to": self._door_label(r["tel"])})
         return {"objects": objs, "doors": doors}
+
+    def _mesh_bounds(self, model: str) -> Optional[tuple[int, ...]]:
+        """Bounds from the mesh itself, for bases whose plugin OBND is all zero."""
+        if not model:
+            return None
+        cache = self.__dict__.setdefault("_zero_bounds", {})
+        if model in cache:
+            return cache[model]
+        out = None
+        try:
+            lib = self.__dict__.get("_bounds_lib")
+            if lib is None and self._index:
+                lib = self._bounds_lib = MeshLibrary(self.root, [p.name for p in self._index.plugins])
+            where, src = lib.locate(model) if lib else ("", None)
+            data = MeshLibrary.read(where, src, model) if where else None
+            tris = _Nif(data).triangles() if data else []
+            if tris:
+                xs = [t[k] for t in tris for k in (0, 3, 6)]
+                ys = [t[k] for t in tris for k in (1, 4, 7)]
+                zs = [t[k] for t in tris for k in (2, 5, 8)]
+                out = (int(min(xs)), int(min(ys)), int(min(zs)), int(max(xs)) + 1, int(max(ys)) + 1, int(max(zs)) + 1)
+        except Exception as mesh_err:
+            print(f"[LIVE MAP ERROR] Could not read bounds from {model}: {mesh_err}")
+            out = None
+        cache[model] = out
+        return out
 
     # ---- mesh outlines (worker thread; the panel asks for the ones it is missing) ----
     def _model_id(self, model: str) -> int:
@@ -1776,7 +1792,7 @@ def service(game_root: str | Path, cache_dir: str | Path | None = None) -> LiveM
 
 
 def character_key(world_id: Any) -> str:
-    """'Booska' from 'world_Booska_2026_11_24_21_47_48_session_...': found places are kept per character."""
+    """Historical private example omitted from QA package."""
     m = re.match(r"^world_(.+?)_\d{4}_\d{2}_\d{2}_", str(world_id or ""))
     return re.sub(r"[^A-Za-z0-9_-]", "_", m.group(1)) if m else "default"
 

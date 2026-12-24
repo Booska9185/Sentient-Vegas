@@ -1,4 +1,5 @@
 #include "controller.h"
+#include "vanilla_chatter.h"
 
 #include <algorithm>
 #include <cctype>
@@ -52,12 +53,22 @@ std::uint32_t g_targetRef = 0;
 std::string g_targetName;
 std::uint32_t g_targetVoice = 0;
 Pending g_pending = Pending::None;
+std::uint32_t g_sideId = 0;
+Pending g_sideKind = Pending::None;
+bool g_sideStreamed = false;
+bool g_sideAbandoned = false;   // the player left: the world talk still coming in is not played
+std::string g_sideKey;          // the AI's request_id for the world talk request
 std::uint32_t g_requestId = 0;
+// Auto Talk six-turn capability: roster is selected by this native request, never by the model.
+std::uint32_t g_autoTalkRequest = 0;
+std::vector<std::uint32_t> g_autoTalkActors;
+std::uint32_t g_sceneRequest = 0;
 std::uint64_t g_micDeadlineMs = 0;
 bool g_streamedSentences = false;
 bool g_micMode = false;
 bool g_listenAfterReply = false;
 std::vector<Item> g_offered, g_requested;
+std::uint32_t g_tradeRef = 0;  // bind the proposal to its original conversation actor
 // Background talk (barks, radiant scenes, gathering) waits while the player talks: the AI's 45 s quiet window,
 // or as long as a refusal's retry_after says. Without it the game walked NPCs together and held them for
 // scenes the AI then refused (Fallout 3 and Vegas, 2026-12-07).
@@ -85,7 +96,7 @@ constexpr float kEarshotUnits = 150.0f;
 // Overheard scenes (Fallout 3 Megaton 2026-12-07: the AI cast Jericho, Cromwell and two settlers from a group
 // spread across town up to 2200 units away). Every member of a scene the player can overhear stands within
 // kOverhearUnits of the player; a line whose speaker has since moved past kOutOfHearingUnits is not heard.
-constexpr float kOverhearUnits = 1000.0f;
+constexpr float kOverhearUnits = 1500.0f;  // match live map / NearbyJson so map-visible NPCs can be overheard
 constexpr float kOutOfHearingUnits = 2000.0f;
 constexpr float kTogetherUnits = 550.0f;  // people this close stand in one conversation
 constexpr int kMaxRadiantRounds = 6;
@@ -103,6 +114,10 @@ std::uint64_t g_nextContinueAt = 0;
 std::uint64_t g_nextRadiantAt = 0, g_nextBarkAt = 0;
 std::map<std::uint32_t, std::uint64_t> g_barkCooldown;
 std::uint32_t g_barkRef = 0;
+// Was 120000 — stamped before reply, so a lone creature waited ~2 minutes after a skip.
+constexpr std::uint64_t kBarkCooldownMs = 35000;
+constexpr std::uint64_t kBarkFirstReadyMs = 5000;
+constexpr std::uint64_t kBarkRetryMs = 6000;
 std::map<std::uint32_t, std::uint64_t> g_spottedUntil;  // refId -> NowMs until which "recent cell" privacy holds
 const void* g_spotCell = nullptr;
 std::uint32_t g_nameplateRef = 0;
@@ -113,24 +128,56 @@ struct GameplayConfig {
     bool micReadyIcon = true;        // MIC_READY_ICON
     bool showActiveNpcName = true;   // SHOW_ACTIVE_NPC_NAME
     bool generatedNames = true;      // GENERATED_NAMES_ENABLED
+    bool textInputEnabled = true;    // TEXT_INPUT_ENABLED: panel /api/chat -> pending_chat.json
     std::string creatureSpeech = "all";  // CREATURE_SPEECH: all (default, every creature), sentient, or none
 };
 GameplayConfig g_cfg;
+std::uint64_t g_lastWebChatPollMs = 0;
 
-// NPCs gather to talk (Sentient Oblivion parity): an anchor within earshot holds still while 1-2 others walk
-// over with StartConversation <anchor> SentMeet (Sentient.esp DIAL 0x803; Cmd_StartConversation_Execute
-// falloutnv-1.4.0.525 0x005C8740 takes any loaded actor pair). The AI talk starts once everyone arrived,
-// or after 25 s with whoever is within 500 units of the anchor.
+std::string g_groupError;
+std::uint64_t g_groupErrorUntil = 0;
+
+std::string GroupErrorHudLabel(const std::string& reason) {
+    if (reason.find("no available pair") != std::string::npos) return "No pair ready";
+    if (reason.find("meeting marker") != std::string::npos) return "Gather failed";
+    if (reason.find("travel records") != std::string::npos) return "Gather failed";
+    if (reason.find("no group") != std::string::npos) return "Nobody nearby";
+    if (reason.find("could not form") != std::string::npos) return "Group not ready";
+    if (reason.find("dialogue is busy") != std::string::npos) return "Dialogue busy";
+    const std::string pref = "Conversation failed: ";
+    std::string rest = reason.rfind(pref, 0) == 0 ? reason.substr(pref.size()) : reason;
+    if (rest.size() > 72) rest = rest.substr(0, 69) + "...";
+    return rest.empty() ? "Gather failed" : rest;
+}
+
+void ShowGroupError(const std::string& reason, bool showHud = true) {
+    if (g_groupError != reason || NowMs() >= g_groupErrorUntil)
+        Log("Conversation error: %s", reason.c_str());
+    if (!showHud) return;  // ambient listen misses: do not cover HIDDEN/DETECTED
+    g_groupError = reason;
+    g_groupErrorUntil = NowMs() + 4500;
+}
+
+struct GatherWalker {
+    std::uint32_t id = 0;
+    std::uint32_t packageId = 0;
+    bool issued = false;
+};
 struct GatherState {
+    bool active = false;
+    bool anchorHeld = false;
     std::uint32_t anchor = 0;
-    std::vector<std::uint32_t> walkers;
-    std::set<std::uint32_t> arrived;
+    std::vector<GatherWalker> walkers;   // up to 4; the anchor stays, five people in all
+    std::vector<std::uint32_t> waiting;  // already beside the anchor when the walk started
+    Pending kind = Pending::None;
     std::uint64_t startedAt = 0;
-    std::uint64_t deadline = 0;
-    std::map<std::uint32_t, float> walkerDist;
+    std::uint64_t lastTick = 0;  // walk time counts only while the game runs
+    std::uint64_t nextCheck = 0;
+    std::uint64_t nextTraceAt = 0;
 };
 GatherState g_gather;
 std::map<std::uint64_t, std::uint64_t> g_gatherCooldown;
+std::set<std::uint32_t> g_releaseTravel;
 
 std::uint64_t GatherPairKey(std::uint32_t a, std::uint32_t b) {
     const std::uint32_t lo = a < b ? a : b;
@@ -144,9 +191,10 @@ bool GatherPairCooling(std::uint32_t a, std::uint32_t b) {
 }
 
 void NoteGatherFailed(std::uint32_t a, std::uint32_t b) {
-    g_gatherCooldown[GatherPairKey(a, b)] = NowMs() + 180000;
+    g_gatherCooldown[GatherPairKey(a, b)] = NowMs() + 30000;
 }
 std::vector<std::uint32_t> g_heldActors;  // SetRestrained 1 by the gather; released on a timer or reset
+std::vector<std::uint32_t> g_releaseAfterLoad;  // a restraint persists in the save even when the actor is unloaded
 std::uint64_t g_heldReleaseAt = 0;
 std::set<std::uint32_t> g_aiFollowers;  // actors the AI itself made followers; vanilla companions are never touched
 std::uint64_t g_gameplayMtime = 0;
@@ -285,15 +333,16 @@ void ReloadGameplayConfig(bool force) {
             cfg.micReadyIcon = JsonFlag(v["mic_ready_icon"], true);
             cfg.showActiveNpcName = JsonFlag(v["show_active_npc_name"], true);
             cfg.generatedNames = JsonFlag(v["generated_names_enabled"], true);
+            cfg.textInputEnabled = JsonFlag(v["text_input_enabled"], true);
             cfg.creatureSpeech = Lower(v["creature_speech"].Str("all"));
             if (cfg.creatureSpeech != "all" && cfg.creatureSpeech != "sentient" && cfg.creatureSpeech != "none")
                 cfg.creatureSpeech = "all";
         }
     }
     g_cfg = cfg;
-    Log("Gameplay switches: mic_target=%s mic_ready_notice=%d show_names=%d generated_names=%d creature_speech=%s",
+    Log("Gameplay switches: mic_target=%s mic_ready_notice=%d show_names=%d generated_names=%d text_input=%d creature_speech=%s",
         cfg.micTargetLook ? "look" : "open", cfg.micReadyIcon ? 1 : 0, cfg.showActiveNpcName ? 1 : 0,
-        cfg.generatedNames ? 1 : 0, cfg.creatureSpeech.c_str());
+        cfg.generatedNames ? 1 : 0, cfg.textInputEnabled ? 1 : 0, cfg.creatureSpeech.c_str());
 }
 
 bool CreatureMaySpeak(const ActorInfo& actor) {
@@ -417,14 +466,14 @@ bool GameHasFocus() {
     return pid == GetCurrentProcessId();
 }
 
-bool Run(const std::string& line) {
+bool Run(const std::string& line, TESObjectREFR* target = nullptr) {
     if (!g_console) {
         Log("Script runner unavailable; skipped: %s", line.c_str());
         return false;
     }
     Log("Run: %s", line.c_str());
     try {
-        const bool accepted = g_console(line.c_str());
+        const bool accepted = g_console(line.c_str(), target);
         if (!accepted) Log("Script ERROR: engine rejected line: %s", line.c_str());
         return accepted;
     } catch (...) {
@@ -443,12 +492,22 @@ std::string RefExpression(std::uint32_t refId) {
 
 std::string Ref(std::uint32_t refId) { return "eval " + RefExpression(refId) + "."; }
 
+// The travel package paths to SentWalkDestination. Writing that reference's coordinates and
+// parent cell left the engine's loaded marker in SentWalkStorage at 0,0,0, so the walker
+// headed for the exit (Vikki and Vance, 00:50: 556 from Johnson Nash, then 1823).
+bool PutMeetingMarkerAt(TESObjectREFR* marker, TESObjectREFR* target) {
+    if (!marker || !target || !marker->refID || !target->refID) return false;
+    if (!Run("MoveTo " + RefExpression(target->refID), marker)) return false;
+    return SamePlace(marker, target) && ActorDistance(marker, target) <= 64.0f;
+}
+
 bool FindActor(std::uint32_t refId, ActorInfo& out) {
     for (const ActorInfo& a : NearbyActors(6000.0f, 96))
         if (a.refId == refId) {
             out = a;
             return true;
         }
+    if (TESObjectREFR* ref = LoadedActorRef(refId)) return Describe(ref, out);
     return false;
 }
 
@@ -510,6 +569,7 @@ void DropFrameLines(const std::string& json) {
     ReportLine(v["sentence"]["line_key"].Str(), LineFate::Dropped);
     for (const JsonValue& s : v["sentences"].items) ReportLine(s["line_key"].Str(), LineFate::Dropped);
     for (const JsonValue& s : v["lines"].items) ReportLine(s["line_key"].Str(), LineFate::Dropped);
+    for (const JsonValue& s : v["auto_talk_lines"].items) ReportLine(s["line_key"].Str(), LineFate::Dropped);
 }
 
 void SendSceneCancelled(const std::string& requestKey) {
@@ -519,14 +579,25 @@ void SendSceneCancelled(const std::string& requestKey) {
             ",\"cancel_request_id\":" + JsonStr(requestKey) + "}");
 }
 
+bool IsGroupScene(Pending kind) { return kind == Pending::Listen || kind == Pending::Radiant; }
+bool IsSceneKind(Pending kind) { return IsGroupScene(kind) || kind == Pending::Bark; }
+
 // Drop the request in flight. When it was world talk, the AI is told, so it stops writing it and never records it as
 // heard (Fallout 3 2026-12-07: a scene dropped at a door was still saved to six memories).
+// IpcCancel keeps parallel/world-talk frames so open-mic cancel does not kill ambient scenes.
 void CancelActive() {
-    if (g_pending == Pending::Listen || g_pending == Pending::Radiant || g_pending == Pending::Bark)
-        SendSceneCancelled(g_requestKey);
-    else
-        FlushLineReports();
+    if (IsSceneKind(g_pending)) SendSceneCancelled(g_requestKey);
+    else FlushLineReports();
     IpcCancel();
+}
+
+// World talk still being written is no longer wanted after the player leaves the place or turns Listen-in off.
+// Player dialogue does not cancel it; queued scene lines pause until the player's turn ends.
+void AbandonWorldTalk(const char* why) {
+    if (!g_sideId || g_sideAbandoned) return;
+    g_sideAbandoned = true;
+    SendSceneCancelled(g_sideKey);
+    Log("World talk req=%u dropped: %s", g_sideId, why);
 }
 
 void Begin(Pending kind, const std::string& payload) {
@@ -537,11 +608,26 @@ void Begin(Pending kind, const std::string& payload) {
     g_requestId = IpcRequest(payload);
 }
 
+bool DispatchWorld(Pending kind, const std::string& payload) {
+    if (IsGroupScene(kind) || g_micMode || g_pending == Pending::Mic) {
+        if (g_sideId) return false;
+        g_sideKind = kind;
+        g_sideStreamed = false;
+        g_sideAbandoned = false;
+        g_sideKey = RequestKeyOf(payload);
+        g_sideId = IpcRequestParallel(payload);
+        if (IsGroupScene(kind)) g_sceneRequest = g_sideId;
+        Log("World talk alongside open mic kind=%d req=%u", static_cast<int>(kind), g_sideId);
+        return true;
+    }
+    Begin(kind, payload);
+    if (IsGroupScene(kind)) g_sceneRequest = g_requestId;
+    return true;
+}
+
 bool IsPlayerTurn(Pending kind) {
     return kind == Pending::Dialogue || kind == Pending::PlayerSpeak || kind == Pending::Describe;
 }
-
-bool IsSceneKind(Pending kind) { return kind == Pending::Listen || kind == Pending::Radiant || kind == Pending::Bark; }
 
 void QuietWorldTalk(std::uint64_t ms) {
     const std::uint64_t until = NowMs() + ms;
@@ -565,10 +651,18 @@ std::map<std::uint32_t, Turn> g_turnTo;
 
 void TurnToward(std::uint32_t refId, TESObjectREFR* ref, float x, float y) {
     float heading = 0.0f;
-    if (ref && FacePointAngleDegrees(ref, x, y, kFaceTurnCos, heading))
+    if (ref && FacePointAngleDegrees(ref, x, y, kFaceTurnCos, heading)) {
+        const auto existing = g_turnTo.find(refId);
+        const bool fresh = existing == g_turnTo.end() ||
+            std::fabs(std::remainder(existing->second.heading - heading, 360.0f)) > 5.0f;
         g_turnTo[refId] = Turn{heading, static_cast<int>(180.0f / kTurnStepDegrees) + 3};
-    else
+        if (fresh) {
+            const float now = ref->rotZ * 57.2957795f;
+            Log("NPC face %08X heading %.0f -> %.0f sitting=%d", refId, now, heading, UsingFurniture(ref) ? 1 : 0);
+        }
+    } else {
         g_turnTo.erase(refId);
+    }
 }
 
 void LetGoOfLook(std::uint32_t refId) {
@@ -583,15 +677,17 @@ void Stage(std::uint32_t refId, bool on) {
     if (!refId) return;
     if (on) {
         ActorInfo actor;
-        if (!FindActor(refId, actor) || UsingFurniture(actor.ref)) return;
+        // Creatures/robots speak without SetRestrained (eyebots, ED-E, etc.); combatants stay free to fight.
+        if (!FindActor(refId, actor) || !actor.ref || actor.creature || UsingFurniture(actor.ref)) return;
+        if (InCombat(actor.ref)) return;
         CutVanillaDialogue(refId);
-        if (Run(Ref(refId) + "SetRestrained 1")) {
+        if (Run("SetRestrained 1", actor.ref)) {
             g_dialogueHold = refId;
             if (TESObjectREFR* player = Player()) TurnToward(refId, actor.ref, player->position.x, player->position.y);
         }
     } else if (g_dialogueHold == refId) {
         LetGoOfLook(refId);
-        Run(Ref(refId) + "SetRestrained 0");
+        Run("SetRestrained 0", LoadedActorRef(refId));
         g_dialogueHold = 0;
         g_turnTo.erase(refId);
     }
@@ -628,7 +724,28 @@ int MoneyInHand() {
     return 0;
 }
 
+void ReleaseHeldActors();
+
+void StopConversationTravel(std::uint32_t id) {
+    if (!id) return;
+    TESObjectREFR* ref = LoadedActorRef(id);
+    if (!ref || (ConversationTravelActive(ref) && !Run(Ref(id) + "RemoveScriptPackage")))
+        g_releaseTravel.insert(id);
+}
+
+void ReleaseGather(bool releaseAnchor = true) {
+    if (!g_gather.active) return;
+    for (const GatherWalker& walker : g_gather.walkers)
+        if (walker.issued) StopConversationTravel(walker.id);
+    if (releaseAnchor && g_gather.anchorHeld) ReleaseHeldActors();
+    g_gather = GatherState{};
+}
+
 void SendDialogue(const ActorInfo& target, const std::string& prompt) {
+    g_tradeRef = 0;
+    g_requested.clear();
+    g_offered.clear();
+    ReleaseGather();
     if (!CreatureMaySpeak(target)) {
         Log("Dialogue: %s skipped; creature speech is off", target.name.c_str());
         return;
@@ -640,6 +757,7 @@ void SendDialogue(const ActorInfo& target, const std::string& prompt) {
         Stage(target.refId, true);
     }
     std::string dispName = DisplayActorName(target);
+    if (g_targetRef != target.refId || !(target.refId)) { g_tradeRef = 0; g_requested.clear(); g_offered.clear(); }
     g_targetRef = target.refId;
     g_targetName = dispName;
     g_targetVoice = target.voiceTypeId;
@@ -660,18 +778,24 @@ void SendDialogue(const ActorInfo& target, const std::string& prompt) {
 void EndConversation(bool quiet, bool touchWorld = true) {
     if (touchWorld) Stage(g_targetRef, false);  // never run script lines while a save is loading
     else g_dialogueHold = 0;
+    if (touchWorld) ReleaseGather();
+    else g_gather = GatherState{};
     if (g_pending == Pending::Mic) IpcSend(BasePayload("cancel_microphone_listen") + "}");
     CancelActive();
     StopAllLines(touchWorld);
     g_pending = Pending::None;
     g_micDeadlineMs = 0;
+    if (g_targetRef != 0 || !(0)) { g_tradeRef = 0; g_requested.clear(); g_offered.clear(); }
     g_targetRef = 0;
+    // Open mic is its own switch. Ending a partner must not force F7 again; world talk on the side channel
+    // keeps its cast until the scene finishes or the player leaves.
     if (g_micMode) g_listenAfterReply = true;
     else g_listenAfterReply = false;
     g_listenMode = g_listenWanted;
-    g_sceneGroup.clear();
-    g_sceneRound = 0;
-    g_radiantRounds = 0;
+    if (!g_sideId && g_sceneGroup.empty()) {
+        g_sceneRound = 0;
+        g_radiantRounds = 0;
+    }
     g_offered.clear();
     g_requested.clear();
     if (!quiet) HudMessage("Conversation ended.", 1.5f);
@@ -752,6 +876,42 @@ bool PickMicTarget(const std::string& said, ActorInfo& out) {
     return false;
 }
 
+bool GroupOrPlayerInCombat(const std::vector<ActorInfo>& group) {
+    if (TESObjectREFR* player = Player(); player && InCombat(player)) return true;
+    for (const ActorInfo& a : group) {
+        if (a.ref && InCombat(a.ref)) return true;
+    }
+    return false;
+}
+
+std::string ParticipantCombatFields(const ActorInfo& a) {
+    std::string fields;
+    if (a.ref && InCombat(a.ref)) fields += ",\"in_combat\":true";
+    const bool teammate = a.ref && IsPlayerTeammate(a.ref);
+    if (teammate) fields += ",\"is_teammate\":true";
+    if (a.disposition >= 0) fields += ",\"disposition\":" + std::to_string(static_cast<int>(a.disposition));
+    TESObjectREFR* player = Player();
+    TESObjectREFR* target = a.ref ? CombatTargetOf(a.ref) : nullptr;
+    if (target) {
+        if (player && target == player) {
+            fields += ",\"combat_target\":" + JsonStr(PlayerName());
+            fields += ",\"combat_target_is_player\":true";
+            fields += ",\"hostile\":true";
+        } else {
+            ActorInfo info;
+            if (Describe(target, info)) {
+                if (!info.name.empty()) fields += ",\"combat_target\":" + JsonStr(info.name);
+                if (info.refId) fields += ",\"combat_target_ref\":" + JsonStr(FormIdHex(info.refId));
+            }
+            if (a.ref && InCombat(a.ref) && !teammate && a.disposition >= 0.0 && a.disposition < 30.0)
+                fields += ",\"hostile\":true";
+        }
+    } else if (a.ref && InCombat(a.ref) && !teammate && a.disposition >= 0.0 && a.disposition < 30.0) {
+        fields += ",\"hostile\":true";
+    }
+    return fields;
+}
+
 std::string ParticipantsJson(const std::vector<ActorInfo>& group) {
     TESObjectREFR* player = Player();
     std::string parts = "[";
@@ -768,7 +928,7 @@ std::string ParticipantsJson(const std::vector<ActorInfo>& group) {
                  ",\"distance_to_player\":" + std::to_string(static_cast<int>(a.distance)) +
                  ",\"los_to_player\":" + (Detects(a.ref, player) ? "true" : "false") +
                  ",\"detected_player\":" + (PrivacyDetected(a, player) ? "true" : "false") +
-                 ",\"privacy_tier\":" + JsonStr(PrivacyTier(a, player)) + "}";
+                 ",\"privacy_tier\":" + JsonStr(PrivacyTier(a, player)) + ParticipantCombatFields(a) + "}";
     }
     return parts + "]";
 }
@@ -777,19 +937,25 @@ std::string ParticipantsJson(const std::vector<ActorInfo>& group) {
 // An overheard conversation is between people who are really together: settled (seated, or standing still for a
 // moment rather than walking past each other), within talking distance of everyone else in it, on the same floor,
 // and it starts only where the player hears it. The scene then belongs to that circle and only its people end it: when
-// one walks off, leaves the others, fights or sleeps, the AI stops writing it and its waiting lines are not said.
-// The player walking away does not end it ("if I walk away a conversation shouldn't stop ... it should work like
-// normal: if I get too far away it slowly goes quiet and if I come back I can hear them again"): each line is said by
-// its NPC in the world, the game's own 3D sound fades it with distance, and its words show only while the player hears.
-constexpr float kCircleUnits = 300.0f;         // everyone in one conversation is within this of everyone else
-constexpr float kCircleFloorUnits = 120.0f;    // ... and on the same floor
+// one leaves the shared place/floor, dies, or sleeps, the AI stops writing it and its waiting lines are not said.
+// Combat movement must NOT end the scene — fighters stay free (no SetRestrained) and routinely drift hundreds of
+// units while still talking (Ken/Earl 2026-12-08 18:03: drift 322 aborted a still-together fight scene).
+// The player walking away does not end it: each line is said by its NPC in the world, native 3D sound fades it,
+// and its words show only while the player hears.
+constexpr float kCircleUnits = 700.0f;         // ambient group / in-place conversation distance
+constexpr float kCircleFloorUnits = 120.0f;    // interiors / real multi-storey
+constexpr float kOutdoorFloorUnits = 360.0f;   // open yards — rubble/slopes, not floors
 constexpr float kSettledUnits = 48.0f;         // moved less than this ...
-constexpr std::uint64_t kSettledMs = 2500;     // ... for this long: settled, not walking past
-constexpr float kWalkedOffUnits = 220.0f;      // a member this far from where the scene began has walked off
+constexpr std::uint64_t kSettledMs = 1500;     // ... for this long: settled, not walking past
+constexpr float kBarkUnits = 900.0f;           // solo ambient bark radius (must match HasSingle + TryAmbientBark)
 
 bool LineHeard(std::uint32_t speakerRef, Hearing& why);
+bool GroupHeard(const std::vector<ActorInfo>& group);
 void HoldActor(std::uint32_t id);
+bool HeldByUs(std::uint32_t id);
+bool TryReleaseSceneHold(std::uint32_t id);
 void ReleaseHeldActors();
+void FreeCombatLocomotion();
 void FaceCircle();
 
 struct Track {
@@ -830,15 +996,35 @@ bool Settled(const ActorInfo& a, std::uint64_t now) {
     return it != g_tracks.end() && now - it->second.seen <= 1500 && now - it->second.still >= kSettledMs;
 }
 
-// Within talking distance of each other and on the same floor.
-bool Together(const ActorInfo& a, const ActorInfo& b, float slack = 0.0f) {
-    if (!a.ref || !b.ref) return false;
+// A conversation needs a real shared place and a usable sight path. Interiors use the engine's cached LOS; exteriors
+// stay distance/floor based because live terrain raycasts have crashed while land is streaming.
+bool ConversationVisible(const ActorInfo& a, const ActorInfo& b) {
+    if (!a.ref || !b.ref || !SamePlace(a.ref, b.ref)) return false;
+    if (!SameInteriorCell(a.ref, b.ref)) return true;
     try {
-        const float dz = a.ref->position.z - b.ref->position.z;
-        return (dz < 0.0f ? -dz : dz) <= kCircleFloorUnits && ActorDistance(a.ref, b.ref) <= kCircleUnits + slack;
+        return HasLineOfSight(a.ref, b.ref) || HasLineOfSight(b.ref, a.ref);
     } catch (...) {
         return false;
     }
+}
+
+// Within talking distance of each other, in the same place, and on the same floor.
+float FloorSlack(const ActorInfo& a) {
+    if (a.ref && !SameInteriorCell(a.ref, a.ref)) return kOutdoorFloorUnits;
+    return kCircleFloorUnits;
+}
+
+bool SameFloor(const ActorInfo& a, const ActorInfo& b) {
+    if (!a.ref || !b.ref) return false;
+    try {
+        return std::fabs(a.ref->position.z - b.ref->position.z) <= (std::max)(FloorSlack(a), FloorSlack(b));
+    } catch (...) {
+        return false;
+    }
+}
+
+bool Together(const ActorInfo& a, const ActorInfo& b, float slack = 0.0f) {
+    return ConversationVisible(a, b) && SameFloor(a, b) && ActorDistance(a.ref, b.ref) <= kCircleUnits + slack;
 }
 
 struct CirclePos {
@@ -850,21 +1036,11 @@ struct SceneCircle {
     std::map<std::uint32_t, CirclePos> start;           // where each of them stood when it began
     std::vector<std::vector<std::uint32_t>> offered;    // every circle offered to the AI's director with the request
     const void* place = nullptr;                        // the player's place when it began (a door leaves it behind)
-    std::uint32_t anchor = 0;                           // a forced conversation: whom the others walk over to
-    std::set<std::uint32_t> coming;                     // ... who is still on the way
-    std::uint64_t comeBy = 0;                           // ... and by when (someone not there by then is left out)
     std::uint64_t nextCheck = 0;
+    std::uint64_t nextTraceAt = 0;
     bool ended = false;
 };
 SceneCircle g_circle;
-
-// Set by ForceConversation just before its scene is sent; the circle takes it over when it is bound.
-struct ForcedCast {
-    std::uint32_t anchor = 0;
-    std::set<std::uint32_t> coming;
-};
-ForcedCast g_forcedCast;
-constexpr std::uint64_t kComeByMs = 25000;
 
 // After a conversation its people get on with their own business for a while before listen-in gathers them again:
 // one scene, then their own packages (chained scenes kept the same people on the same topic and their own routines,
@@ -876,13 +1052,30 @@ bool Resting(std::uint32_t refId, std::uint64_t now) {
     return it != g_restUntil.end() && now < it->second;
 }
 
-void RestCast() {
-    const std::uint64_t now = NowMs(), until = now + Secs(40, 60);
+bool AnyNearbyCombat() {
+    if (TESObjectREFR* player = Player(); player && InCombat(player)) return true;
+    for (const ActorInfo& a : NearbyActors(kOverhearUnits, 48)) {
+        if (a.ref && !a.dead && InCombat(a.ref)) return true;
+    }
+    return false;
+}
+
+void RestCast(std::uint64_t now) {
+    const bool combat = AnyNearbyCombat() || GroupOrPlayerInCombat(g_sceneGroup);
+    const std::uint64_t rest = combat ? Secs(28, 40) : Secs(18, 30);
     for (auto it = g_restUntil.begin(); it != g_restUntil.end();) {
         if (now >= it->second) it = g_restUntil.erase(it);
         else ++it;
     }
-    for (std::uint32_t id : g_circle.cast) g_restUntil[id] = until;
+    for (std::uint32_t id : g_circle.cast) {
+        g_restUntil[id] = now + rest;
+        Log("Scene cooldown req=%u: ref=%08X for %u seconds%s",
+            g_circle.request, id, static_cast<unsigned>(rest / 1000), combat ? " (combat stick)" : "");
+    }
+    if (combat) {
+        const std::uint64_t gap = now + Secs(8, 14);
+        if (g_nextRadiantAt < gap) g_nextRadiantAt = gap;
+    }
 }
 
 void BindCircleMember(const ActorInfo& a) {
@@ -891,14 +1084,50 @@ void BindCircleMember(const ActorInfo& a) {
     g_circle.start[a.refId] = CirclePos{a.ref->position.x, a.ref->position.y};
 }
 
+// Their package is sit. Restraining them in the sit==0 gap between chairs froze the next sit in midair
+// (Fallout 3, Jasper 00041716, 23:24:24 sit=0 then sit=3 with no chair).
+std::set<std::uint32_t> g_sceneSitters;
+
+// The sit package is still current after he stands, so he walks to the next chair. A travel package on this
+// spot replaces it before the hold.
+bool PlantStandPackage(const ActorInfo& a) {
+    std::uint32_t markerId = 0;
+    TESObjectREFR* marker = ConversationTravelMarker(&markerId);
+    std::uint32_t packageId = ConversationTravelPackageId(3);
+    if (!packageId) packageId = ConversationTravelPackageId(0);
+    if (!a.ref || !marker || !packageId || !PutMeetingMarkerAt(marker, a.ref)) {
+        Log("NPC stand package failed %08X", a.refId);
+        return false;
+    }
+    if (!Run(Ref(a.refId) + "AddScriptPackage " + FormIdHex(packageId))) {
+        Log("NPC stand package failed %08X: AddScriptPackage %08X", a.refId, packageId);
+        return false;
+    }
+    Log("NPC stand package %08X package=%08X", a.refId, packageId);
+    return true;
+}
+
 // Everyone standing in a conversation stays put until it is over (SetRestrained 1; released when it ends: the user,
 // 2026-12-07, "force the NPCs to do what we want"). A seated NPC keeps their seat and is never touched; the player's
 // companions, and anyone the game itself already holds, are left alone.
 void HoldMember(const ActorInfo& a) {
-    if (!a.ref || a.dead || g_circle.coming.count(a.refId) || UsingFurniture(a.ref) || IsPlayerTeammate(a.ref) ||
-        g_aiFollowers.count(a.refId) || Restrained(a.ref))
+    if (!a.ref || !a.refId || a.dead || HeldByUs(a.refId)) return;
+    const double sit = SitState(a.ref);
+    if (InCombat(a.ref)) {
+        Log("NPC hold skipped %08X: in combat", a.refId);
         return;
+    }
+    if (sit != 0.0 || Sleeping(a.ref)) {
+        Log("NPC hold skipped %08X: sit=%.0f sleeping=%d", a.refId, sit, Sleeping(a.ref) ? 1 : 0);
+        return;
+    }
+    if (IsPlayerTeammate(a.ref) || g_aiFollowers.count(a.refId)) return;
+    if (Restrained(a.ref)) {
+        Log("NPC hold skipped %08X: already restrained", a.refId);
+        return;
+    }
     HoldActor(a.refId);
+    if (HeldByUs(a.refId)) Log("NPC hold: restrained %08X for the scene", a.refId);
 }
 
 void HoldCircle() {
@@ -911,16 +1140,13 @@ void HoldCircle() {
 
 void BindSceneCircle(std::uint32_t request, const std::vector<ActorInfo>& cast,
                      const std::vector<std::vector<ActorInfo>>& offered = {}) {
-    ForcedCast forced = std::move(g_forcedCast);
-    g_forcedCast = ForcedCast{};
     ReleaseHeldActors();  // whoever the last conversation held goes back to what they were doing
     g_circle = SceneCircle{};
+    g_sceneSitters.clear();
     if (!request || cast.size() < 2) return;
     g_circle.request = request;
     g_circle.place = PlayerPlacePtr();
-    g_circle.anchor = forced.anchor;
-    g_circle.coming = std::move(forced.coming);
-    if (!g_circle.coming.empty()) g_circle.comeBy = NowMs() + kComeByMs;
+    g_circle.nextTraceAt = NowMs();
     for (const ActorInfo& a : cast) BindCircleMember(a);
     for (const auto& g : offered) {
         std::vector<std::uint32_t> ids;
@@ -928,8 +1154,8 @@ void BindSceneCircle(std::uint32_t request, const std::vector<ActorInfo>& cast,
         g_circle.offered.push_back(std::move(ids));
     }
     HoldCircle();
-    Log("Scene bound req=%u: %u people standing together, %u walking over, %u held", request,
-        static_cast<unsigned>(g_circle.cast.size()), static_cast<unsigned>(g_circle.coming.size()),
+    Log("Scene bound req=%u: %u people standing together, %u held", request,
+        static_cast<unsigned>(g_circle.cast.size()),
         static_cast<unsigned>(g_heldActors.size()));
 }
 
@@ -937,7 +1163,7 @@ void BindSceneCircle(std::uint32_t request, const std::vector<ActorInfo>& cast,
 // circle offered with the request (the director switched groups), the scene moves to that circle.
 bool AdmitToCircle(std::uint32_t refId) {
     ActorInfo who;
-    if (!FindActor(refId, who) || !who.ref || who.dead) return false;
+    if (Resting(refId, NowMs()) || !FindActor(refId, who) || !who.ref || who.dead) return false;
     for (std::uint32_t id : g_circle.cast) {
         ActorInfo m;
         if (FindActor(id, m) && Together(who, m, 80.0f)) {
@@ -952,8 +1178,6 @@ bool AdmitToCircle(std::uint32_t refId) {
         ReleaseHeldActors();
         g_circle.cast.clear();
         g_circle.start.clear();
-        g_circle.coming.clear();
-        g_circle.anchor = 0;
         for (std::uint32_t id : ids) {
             ActorInfo m;
             if (FindActor(id, m)) BindCircleMember(m);
@@ -965,139 +1189,201 @@ bool AdmitToCircle(std::uint32_t refId) {
     return false;
 }
 
-// What becomes of a line of world talk. A remark, or a line of no scene under way, is said only if the player hears it
-// when it comes up (the hearing rule). A line of a scene under way is said by its circle wherever the player is: heard,
-// or out of earshot (said in the world all the same, and the game's 3D sound makes it quiet). Someone away from the
-// circle does not join the conversation from across the room. A line of someone still walking over waits for them.
+// Group dialogue is rechecked at playback time because the player may move while the AI is writing.
 LineFate SceneLineFate(std::uint32_t speakerRef, std::uint32_t sceneRequest, Hearing& why) {
+    if (!sceneRequest) {
+        const bool heard = LineHeard(speakerRef, why);
+        return heard ? LineFate::Heard : LineFate::Dropped;
+    }
+    if (sceneRequest != g_circle.request || g_circle.ended) {
+        why = Hearing::SceneUnavailable;
+        return LineFate::Dropped;
+    }
+    for (std::uint32_t id : g_circle.cast) {
+        ActorInfo member;
+        if (FindActor(id, member) && member.ref && Sleeping(member.ref)) return LineFate::Waiting;
+    }
     const bool heard = LineHeard(speakerRef, why);
-    if (!sceneRequest || sceneRequest != g_circle.request) return heard ? LineFate::Heard : LineFate::Dropped;
-    if (g_circle.ended) return LineFate::Dropped;
     if (std::find(g_circle.cast.begin(), g_circle.cast.end(), speakerRef) == g_circle.cast.end() && !AdmitToCircle(speakerRef)) {
         why = Hearing::TooFar;
         return LineFate::Dropped;
     }
-    if (g_circle.coming.count(speakerRef)) return LineFate::Waiting;
+    // Participants were checked when the scene began. Native positional audio fades with distance; transient LOS /
+    // earshot / combat drift must not cancel lines that were already dispatched (FO3 parity).
     return heard ? LineFate::Heard : LineFate::OutOfEarshot;
 }
 
 bool SceneStillRunning(std::uint32_t request) {
-    return request && (g_pending == Pending::Listen || g_pending == Pending::Radiant) && g_requestId == request;
+    return request && ((g_sideId == request && !g_sideAbandoned) || (IsGroupScene(g_pending) && g_requestId == request));
 }
 
 // The conversation is over where it stands: the AI stops writing it (and records only the lines that played), and
-// its lines still waiting are not played. The line already playing finishes.
+// its lines still waiting are not played. The line already playing finishes (DropSceneLines leaves the active line).
 void EndSceneCircle(const std::string& why) {
     g_circle.ended = true;
     Log("Scene ended req=%u: %s", g_circle.request, why.c_str());
-    if (SceneStillRunning(g_circle.request)) {
+    if (g_sideId && g_sideId == g_circle.request) {
+        AbandonWorldTalk("the scene ended");
+    } else if (IsGroupScene(g_pending) && g_requestId == g_circle.request) {
         CancelActive();
         g_pending = Pending::None;
     }
     DropSceneLines(g_circle.request);
-    RestCast();
+    const std::uint64_t now = NowMs();
+    RestCast(now);
     ReleaseHeldActors();
+    g_sceneSitters.clear();
     g_sceneGroup.clear();
     g_sceneRound = 0;
     g_radiantRounds = 0;
-    const std::uint64_t next = NowMs() + Secs(3, 6);
+    // Do not start a replacement scene while the last utterance is still on the speakers.
+    const std::uint64_t next = now + (LinesPlaying() ? Secs(2, 4) : Secs(1, 2));
     if (g_nextRadiantAt < next) g_nextRadiantAt = next;
 }
 
-// Someone walking over to a forced conversation: held once they are there (beside the anchor, or settled within
-// talking distance of them); left out of it if they do not get there in time. False: the conversation is over.
-bool CheckComing(std::uint64_t now) {
-    if (g_circle.coming.empty()) return true;
-    ActorInfo anchor;
-    const bool anchorHere = FindActor(g_circle.anchor, anchor) && anchor.ref;
-    for (auto it = g_circle.coming.begin(); it != g_circle.coming.end();) {
-        const std::uint32_t id = *it;
-        ActorInfo w;
-        const bool found = FindActor(id, w) && w.ref && !w.dead;
-        float apart = 1.0e9f;
-        if (found && anchorHere) {
-            try {
-                apart = ActorDistance(w.ref, anchor.ref);
-            } catch (...) {
-            }
-        }
-        if (found && anchorHere && (apart <= kEarshotUnits || (Together(w, anchor) && Settled(w, now)))) {
-            it = g_circle.coming.erase(it);
-            g_circle.start[id] = CirclePos{w.ref->position.x, w.ref->position.y};
-            HoldMember(w);
-            FaceCircle();
-            Log("Scene req=%u: %s joined the others (%.0f from %s)", g_circle.request, DisplayActorName(w).c_str(), apart,
-                DisplayActorName(anchor).c_str());
-            continue;
-        }
-        if (now >= g_circle.comeBy) {
-            Log("Scene req=%u: %s did not get there; left out", g_circle.request,
-                found ? DisplayActorName(w).c_str() : "someone");
-            NoteGatherFailed(g_circle.anchor, id);
-            g_circle.cast.erase(std::remove(g_circle.cast.begin(), g_circle.cast.end(), id), g_circle.cast.end());
-            g_circle.start.erase(id);
-            it = g_circle.coming.erase(it);
-            continue;
-        }
-        ++it;
-    }
-    if (g_circle.cast.size() >= 2) return true;
-    EndSceneCircle("nobody came over");
-    return false;
-}
+bool MeetingGroupReady(const std::vector<ActorInfo>& group);
+bool BeginListenContinue(const std::vector<ActorInfo>& cast, int nextRound);
 
 void CheckSceneCircle(std::uint64_t now) {
-    if (!g_circle.request || g_circle.ended || now < g_circle.nextCheck) return;
-    g_circle.nextCheck = now + 400;
+    if (!g_circle.request || g_circle.ended) return;
     if (!SceneStillRunning(g_circle.request) && !LinesPlaying()) {
-        RestCast();
+        std::vector<ActorInfo> still;
+        for (std::uint32_t id : g_circle.cast) {
+            ActorInfo cur;
+            if (FindActor(id, cur) && cur.ref && !cur.dead && CreatureMaySpeak(cur)) still.push_back(cur);
+        }
+        const bool combat = GroupOrPlayerInCombat(still) || AnyNearbyCombat();
+        const int maxRounds = combat ? 3 : 2;
+        if (g_listenMode && still.size() >= 2 && MeetingGroupReady(still) && g_sceneRound > 0 &&
+            g_sceneRound < maxRounds && g_pending == Pending::None && !g_sideId) {
+            Log("Scene sticky continue: round %d -> %d (%zu cast, combat=%d)", g_sceneRound, g_sceneRound + 1,
+                still.size(), combat ? 1 : 0);
+            if (BeginListenContinue(still, g_sceneRound + 1)) return;
+        }
+        RestCast(now);
         ReleaseHeldActors();
+        g_sceneSitters.clear();
         g_circle = SceneCircle{};  // the scene is over: whoever it held gets on with their business
+        g_radiantRounds = 0;
+        if (!g_listenMode) g_nextRadiantAt = (std::max)(g_nextRadiantAt, now + Secs(1, 2));
         return;
     }
+    if (now < g_circle.nextCheck) return;
+    g_circle.nextCheck = now + 400;
     // Only its people end a conversation; the player walking away does not. Through a door, or into another
     // worldspace, the player leaves them behind, as in the game itself.
     const void* place = PlayerPlacePtr();
     if (place && g_circle.place && place != g_circle.place) return EndSceneCircle("the player left");
-    if (!CheckComing(now)) return;
     std::vector<ActorInfo> here;
+    bool waitingForAwakeParticipant = false;
     for (std::uint32_t id : g_circle.cast) {
         ActorInfo cur;
         if (!FindActor(id, cur) || !cur.ref) continue;  // too far from the player to look at: still talking
         const std::string name = DisplayActorName(cur);
         if (cur.dead) return EndSceneCircle(name + " is dead");
-        if (Sleeping(cur.ref) || InCombat(cur.ref)) return EndSceneCircle(name + " has other things to do");
-        if (g_circle.coming.count(id)) continue;  // on the way over: neither walking off nor with the others yet
-        const CirclePos& s = g_circle.start[id];
-        const float dx = cur.ref->position.x - s.x, dy = cur.ref->position.y - s.y;
-        if (dx * dx + dy * dy > kWalkedOffUnits * kWalkedOffUnits) return EndSceneCircle(name + " walked off");
+        if (Sleeping(cur.ref)) {
+            waitingForAwakeParticipant = true;
+            continue;
+        }
+        // Combatants are not restrained; they strafe/advance while talking. Never treat fight movement as walk-off.
+        if (InCombat(cur.ref)) {
+            if (auto it = g_circle.start.find(id); it != g_circle.start.end() && cur.ref) {
+                it->second.x = cur.ref->position.x;
+                it->second.y = cur.ref->position.y;
+            }
+        } else {
+            const double sit = SitState(cur.ref);
+            if (sit != 0.0) {
+                // On a chair, or getting in or out. Restraining here froze the sit idle in midair.
+                if (g_sceneSitters.insert(id).second)
+                    Log("NPC sit %08X: sit=%.0f, left on the furniture", id, sit);
+                if (HeldByUs(id)) {
+                    g_turnTo.erase(id);
+                    LetGoOfLook(id);
+                    if (!TryReleaseSceneHold(id) &&
+                        std::find(g_releaseAfterLoad.begin(), g_releaseAfterLoad.end(), id) == g_releaseAfterLoad.end()) {
+                        g_releaseAfterLoad.push_back(id);
+                    }
+                    g_heldActors.erase(std::remove(g_heldActors.begin(), g_heldActors.end(), id), g_heldActors.end());
+                    Log("NPC hold released %08X: sit=%.0f, the sit was freezing off the chair", id, sit);
+                }
+            } else if (!HeldByUs(id)) {
+                // Stood up. Replace the sit package before the hold, or he walks to the next chair.
+                if (!g_sceneSitters.count(id) || PlantStandPackage(cur)) HoldMember(cur);
+            }
+        }
         here.push_back(cur);
     }
-    if (here.size() < 2) return;
+    FaceCircle();
+    if (waitingForAwakeParticipant || here.size() < 2) return;
+    const bool combatKeep = GroupOrPlayerInCombat(here) || AnyNearbyCombat();
+    const bool trace = now >= g_circle.nextTraceAt;
+    if (trace) g_circle.nextTraceAt = now + 1000;
     for (const ActorInfo& m : here) {
         bool withSomeone = false;
-        for (const ActorInfo& o : here)
-            if (o.refId != m.refId && Together(m, o, 150.0f)) {
+        for (const ActorInfo& o : here) {
+            if (o.refId == m.refId) continue;
+            // Mid-fight slopes/strafe were ending healthy scenes on floor_delta / Together alone.
+            // Same place + still in conversation range is enough while combat is live (FO3 parity).
+            const float apart = ActorDistance(m.ref, o.ref);
+            const bool sameConversationLevel =
+                SamePlace(m.ref, o.ref) &&
+                (SameFloor(m, o) || (combatKeep && apart <= kCircleUnits + 120.0f));
+            // A scene that already started stays while they share the room. Together() also
+            // demands a line of sight, and that failed between Hank and Lucille at 51 units
+            // (Primm, 00:39:09), which ended the scene and let everyone walk off.
+            const bool together = sameConversationLevel && apart <= kCircleUnits + 150.0f;
+            if (trace) {
+                const bool held = m.refId == g_dialogueHold ||
+                                  std::find(g_heldActors.begin(), g_heldActors.end(), m.refId) != g_heldActors.end();
+                float aim = std::atan2(o.ref->position.x - m.ref->position.x, o.ref->position.y - m.ref->position.y) * 57.2957795f;
+                if (aim < 0.0f) aim += 360.0f;
+                const float head = m.ref->rotZ * 57.2957795f;
+                Log("Scene trace req=%u actor=%s (%08X) pos=%.0f,%.0f,%.0f held=%d restrained=%d "
+                    "sit=%.0f sleep=%d travel=%d head=%.0f aim=%.0f off=%.0f partner=%s apart=%.0f same_place=%d floor_delta=%.0f together=%d combat=%d",
+                    g_circle.request, DisplayActorName(m).c_str(), m.refId, m.ref->position.x, m.ref->position.y,
+                    m.ref->position.z, held ? 1 : 0, Restrained(m.ref) ? 1 : 0, SitState(m.ref), Sleeping(m.ref) ? 1 : 0,
+                    ConversationTravelActive(m.ref) ? 1 : 0, head, aim, std::remainder(aim - head, 360.0f),
+                    DisplayActorName(o).c_str(), apart,
+                    SamePlace(m.ref, o.ref) ? 1 : 0, std::fabs(m.ref->position.z - o.ref->position.z),
+                    together ? 1 : 0, combatKeep ? 1 : 0);
+            }
+            if (together) {
                 withSomeone = true;
                 break;
             }
-        if (!withSomeone) return EndSceneCircle(DisplayActorName(m) + " is no longer with the others");
+        }
+        if (!withSomeone) {
+            for (const ActorInfo& o : here) {
+                if (o.refId == m.refId) continue;
+                Log("Scene separation trace req=%u actor=%s (%08X) partner=%s (%08X) apart=%.0f same_place=%d "
+                    "floor_delta=%.0f combat=%d",
+                    g_circle.request, DisplayActorName(m).c_str(), m.refId, DisplayActorName(o).c_str(), o.refId,
+                    ActorDistance(m.ref, o.ref), SamePlace(m.ref, o.ref) ? 1 : 0,
+                    std::fabs(m.ref->position.z - o.ref->position.z), combatKeep ? 1 : 0);
+            }
+            return EndSceneCircle(DisplayActorName(m) + " left the shared place or floor");
+        }
     }
 }
 
 void SceneCircleTick() {
     const std::uint64_t now = NowMs();
+    FreeCombatLocomotion();  // peaceful MeetingGroup → attack: unrestrain before combat AI is stuck
     TrackActors(now);
     CheckSceneCircle(now);
 }
 
 std::vector<std::vector<ActorInfo>> CollectCandidateGroups(float maxRadius) {
     const std::uint64_t now = NowMs();
+    const bool combatNearby = AnyNearbyCombat();
     std::vector<ActorInfo> candidates;
-    for (const ActorInfo& a : NearbyActors(maxRadius, 64)) {
-        if (!a.dead && a.ref && CreatureMaySpeak(a) && !Sleeping(a.ref) && !InCombat(a.ref) && Settled(a, now) &&
-            !(g_listenMode && Resting(a.refId, now)))
+    for (const ActorInfo& a : NearbyActors(maxRadius, 96)) {
+        if (!a.dead && a.ref && CreatureMaySpeak(a) && !Sleeping(a.ref) && Settled(a, now)) {
+            // Combat: honor rest fully so the same nearby set does not thrash pair swaps.
+            if (Resting(a.refId, now) && (combatNearby || a.distance > kCircleUnits)) continue;
             candidates.push_back(a);
+        }
     }
     std::vector<std::vector<ActorInfo>> groups;
     if (candidates.size() < 2) return groups;
@@ -1183,21 +1469,6 @@ std::vector<std::vector<ActorInfo>> CollectCandidateGroups(float maxRadius) {
     return groups;
 }
 
-std::vector<ActorInfo> CollectGroup(float radius, size_t minCount) {
-    auto groups = CollectCandidateGroups(radius);
-    if (!groups.empty() && groups[0].size() >= minCount) return groups[0];
-    std::vector<ActorInfo> group;
-    if (minCount <= 1) {
-        for (const ActorInfo& a : NearbyActors(radius, 48)) {
-            if (!a.dead) {
-                group.push_back(a);
-                break;
-            }
-        }
-    }
-    if (group.size() < minCount) group.clear();
-    return group;
-}
 
 std::string CandidateGroupsJson(const std::vector<std::vector<ActorInfo>>& groups) {
     std::string out = "[";
@@ -1211,44 +1482,128 @@ std::string CandidateGroupsJson(const std::vector<std::vector<ActorInfo>>& group
     return out + "]";
 }
 
+bool TryReleaseSceneHold(std::uint32_t id) {
+    TESObjectREFR* ref = LoadedActorRef(id);
+    if (!ref) return false;
+    if (!Restrained(ref)) return true;
+    if (!Run("SetRestrained 0", ref) || Restrained(ref)) return false;
+    // EvaluatePackage is a vanilla statement, not an xNVSE boolean expression. Its stock handler
+    // receives thisObj; use the same byte-attested target context as SetRestrained.
+    const bool reevaluated = Run("EvaluatePackage", ref);
+    bool ownTravel = false;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t package = ConversationTravelPackageId(i);
+        if (package && ConversationTravelActive(ref, package)) ownTravel = true;
+    }
+    Log("NPC hold: package reevaluation %s %08X restrained=%d ownTravel=%d", reevaluated ? "accepted" : "failed", id, Restrained(ref) ? 1 : 0, ownTravel ? 1 : 0);
+    Log("NPC hold: released %08X", id);
+    return true;
+}
+
 void ReleaseHeldActors() {
-    if (!g_heldActors.empty()) Log("Released %u NPC(s) a conversation held", static_cast<unsigned>(g_heldActors.size()));
     for (std::uint32_t id : g_heldActors) {
-        if (id != g_dialogueHold) LetGoOfLook(id);
-        Run(Ref(id) + "SetRestrained 0");
-        Run(Ref(id) + "evp");  // back to their own package at once
-        if (id != g_dialogueHold) g_turnTo.erase(id);
+        if (id == g_dialogueHold) continue;
+        LetGoOfLook(id);
+        if (!TryReleaseSceneHold(id) &&
+            std::find(g_releaseAfterLoad.begin(), g_releaseAfterLoad.end(), id) == g_releaseAfterLoad.end()) {
+            g_releaseAfterLoad.push_back(id);
+            Log("NPC hold: release pending for %08X", id);
+        }
+        g_turnTo.erase(id);
     }
     g_heldActors.clear();
     g_heldReleaseAt = 0;
 }
 
-// NPCs a conversation held when the loaded save was made: the save keeps them restrained, so they are let go as soon
-// as they are near the player again.
-std::vector<std::uint32_t> g_releaseAfterLoad;
-std::uint64_t g_nextReleaseCheck = 0;
-
-void ReleaseAfterLoadTick(std::uint64_t now) {
-    if (g_releaseAfterLoad.empty() || now < g_nextReleaseCheck) return;
-    g_nextReleaseCheck = now + 1000;
-    for (auto it = g_releaseAfterLoad.begin(); it != g_releaseAfterLoad.end();) {
-        ActorInfo a;
-        if (!FindActor(*it, a) || !a.ref) {
+// Peaceful MeetingGroup / Stage leave SetRestrained on actors who then fight when the player attacks.
+// Combat stickiness keeps speech alive — locomotion/AI must be freed immediately (never silence).
+// Gate to the player or this cast/gather — unrelated fights in earshot must not drop peaceful holds.
+void FreeCombatLocomotion() {
+    const bool sceneLive = g_circle.request && !g_circle.ended;
+    const bool playerFighting = []() {
+        TESObjectREFR* player = Player();
+        return player && InCombat(player);
+    }();
+    bool castFighting = false;
+    if (sceneLive) {
+        for (std::uint32_t cid : g_circle.cast) {
+            if (TESObjectREFR* cref = LoadedActorRef(cid); cref && InCombat(cref)) {
+                castFighting = true;
+                break;
+            }
+        }
+    }
+    const bool sceneHostilities = playerFighting || castFighting;
+    auto shouldFree = [&](std::uint32_t id, TESObjectREFR* ref) -> bool {
+        if (!ref) return false;
+        if (InCombat(ref)) return true;
+        // Player / cast opened fire on a peaceful scene: free before the engine marks each InCombat.
+        return sceneHostilities && sceneLive &&
+               std::find(g_circle.cast.begin(), g_circle.cast.end(), id) != g_circle.cast.end();
+    };
+    if (g_dialogueHold) {
+        if (TESObjectREFR* ref = LoadedActorRef(g_dialogueHold); shouldFree(g_dialogueHold, ref))
+            Stage(g_dialogueHold, false);
+    }
+    for (auto it = g_heldActors.begin(); it != g_heldActors.end();) {
+        const std::uint32_t id = *it;
+        TESObjectREFR* ref = LoadedActorRef(id);
+        if (!shouldFree(id, ref)) {
             ++it;
             continue;
         }
-        if (Restrained(a.ref) && std::find(g_heldActors.begin(), g_heldActors.end(), *it) == g_heldActors.end()) {
-            Run(Ref(*it) + "SetRestrained 0");
-            Run(Ref(*it) + "evp");
-            Log("Released %s: a conversation held them when the save was made", DisplayActorName(a).c_str());
+        LetGoOfLook(id);
+        if (!TryReleaseSceneHold(id) &&
+            std::find(g_releaseAfterLoad.begin(), g_releaseAfterLoad.end(), id) == g_releaseAfterLoad.end()) {
+            g_releaseAfterLoad.push_back(id);
+            Log("NPC hold: release pending for %08X", id);
         }
-        it = g_releaseAfterLoad.erase(it);
+        g_turnTo.erase(id);
+        StopConversationTravel(id);
+        Log("Combat free: released hold on %08X so combat AI can move", id);
+        it = g_heldActors.erase(it);
+    }
+    if (g_gather.active) {
+        bool combatGather = playerFighting;
+        ActorInfo anchor, walker;
+        if (FindActor(g_gather.anchor, anchor) && anchor.ref && InCombat(anchor.ref)) combatGather = true;
+        for (const GatherWalker& order : g_gather.walkers)
+            if (FindActor(order.id, walker) && walker.ref && InCombat(walker.ref)) combatGather = true;
+        if (combatGather) {
+            Log("Combat free: dropping gather so combat AI runs");
+            ReleaseGather();
+        }
+    }
+}
+
+std::uint64_t g_nextReleaseCheck = 0;
+
+void ReleaseAfterLoadTick(std::uint64_t now) {
+    if ((g_releaseAfterLoad.empty() && g_releaseTravel.empty()) || now < g_nextReleaseCheck) return;
+    g_nextReleaseCheck = now + 1000;
+    for (auto it = g_releaseTravel.begin(); it != g_releaseTravel.end();) {
+        TESObjectREFR* ref = LoadedActorRef(*it);
+        if (!ref || (ConversationTravelActive(ref) && !Run(Ref(*it) + "RemoveScriptPackage"))) ++it;
+        else it = g_releaseTravel.erase(it);
+    }
+    for (auto it = g_releaseAfterLoad.begin(); it != g_releaseAfterLoad.end();) {
+        if (*it == g_dialogueHold || std::find(g_heldActors.begin(), g_heldActors.end(), *it) != g_heldActors.end() ||
+            TryReleaseSceneHold(*it))
+            it = g_releaseAfterLoad.erase(it);
+        else ++it;
     }
 }
 
 void HoldActor(std::uint32_t id) {
     if (std::find(g_heldActors.begin(), g_heldActors.end(), id) != g_heldActors.end()) return;
-    Run(Ref(id) + "SetRestrained 1");
+    TESObjectREFR* ref = LoadedActorRef(id);
+    if (!ref || InCombat(ref)) return;
+    if (!Run("SetRestrained 1", ref)) return;
+    ActorInfo actor;
+    if (!FindActor(id, actor) || !actor.ref || !Restrained(actor.ref)) {
+        Log("Hold failed: %08X did not become restrained", id);
+        return;
+    }
     g_heldActors.push_back(id);
 }
 
@@ -1261,20 +1616,26 @@ bool HeldByUs(std::uint32_t id) {
 void FaceCircle() {
     std::vector<std::pair<std::uint32_t, TESObjectREFR*>> here;
     for (std::uint32_t id : g_circle.cast) {
-        if (g_circle.coming.count(id)) continue;
         if (TESObjectREFR* ref = LoadedActorRef(id)) here.emplace_back(id, ref);
     }
     for (const auto& m : here) {
-        if (!HeldByUs(m.first) || UsingFurniture(m.second)) continue;
+        if (!HeldByUs(m.first) || InCombat(m.second) || UsingFurniture(m.second)) continue;
         float sx = 0.0f, sy = 0.0f;
         int n = 0;
         for (const auto& o : here) {
             if (o.first == m.first || !SamePlace(m.second, o.second)) continue;
+            if (SameInteriorCell(m.second, o.second)) {
+                bool seen = false;
+                try { seen = HasLineOfSight(m.second, o.second) || HasLineOfSight(o.second, m.second); }
+                catch (...) { seen = false; }
+                if (!seen) continue;
+            }
             sx += o.second->position.x;
             sy += o.second->position.y;
             ++n;
         }
         if (n) TurnToward(m.first, m.second, sx / static_cast<float>(n), sy / static_cast<float>(n));
+        else g_turnTo.erase(m.first);
     }
 }
 
@@ -1288,7 +1649,7 @@ void ConversationHeadsTick(std::uint64_t now) {
         g_nextTurnStep = now + kTurnStepMs;
         for (auto it = g_turnTo.begin(); it != g_turnTo.end();) {
             TESObjectREFR* ref = HeldByUs(it->first) ? LoadedActorRef(it->first) : nullptr;
-            if (!ref || UsingFurniture(ref) || --it->second.stepsLeft < 0) {
+            if (!ref || InCombat(ref) || UsingFurniture(ref) || --it->second.stepsLeft < 0) {
                 it = g_turnTo.erase(it);
                 continue;
             }
@@ -1302,7 +1663,10 @@ void ConversationHeadsTick(std::uint64_t now) {
             std::snprintf(angle, sizeof(angle), "%.1f", next);
             // NVSE's expression parser (eval) takes an axis as a string; quoted, it parses without a warning.
             const bool ran = Run(Ref(it->first) + "SetAngle \"Z\" " + angle);
-            if (last || !ran) it = g_turnTo.erase(it);
+            ref->rotZ = next * (3.14159265f / 180.0f);
+            if (!ran && it->second.stepsLeft == static_cast<int>(180.0f / kTurnStepDegrees) + 2)
+                Log("NPC face %08X: SetAngle Z %s refused; heading written directly", it->first, angle);
+            if (last) it = g_turnTo.erase(it);
             else ++it;
         }
     }
@@ -1314,222 +1678,480 @@ void ConversationHeadsTick(std::uint64_t now) {
         if (id && id != 0x14) ids.insert(id);
     for (std::uint32_t id : ids) {
         TESObjectREFR* ref = LoadedActorRef(id);
-        if (ref && ClampActorHeadTrack(ref) && now >= g_clampLogAt[id]) {
+        if (ref && !InCombat(ref) && ClampActorHeadTrack(ref) && now >= g_clampLogAt[id]) {
             g_clampLogAt[id] = now + 3000;
             Log("Head clamp: %08X turned its head past 35 degrees; let go", id);
         }
     }
 }
 
-void GatherReset(bool release) {
-    if (release) ReleaseHeldActors();
-    g_gather = GatherState{};
+bool NearbyPairBlocksBarks() {
+    constexpr float kBarkGroupDistance = kCircleUnits;
+    const auto nearby = NearbyActors(kOverhearUnits + kBarkGroupDistance, 64);
+    for (const ActorInfo& a : nearby) {
+        if (!a.ref || a.dead || a.distance > kOverhearUnits) continue;
+        for (const ActorInfo& b : nearby) {
+            if (!b.ref || b.refId == a.refId || b.dead || !SamePlace(a.ref, b.ref)) continue;
+            if (ActorDistance(a.ref, b.ref) > kBarkGroupDistance) continue;
+            const float floorSlack = (std::max)(FloorSlack(a), FloorSlack(b));
+            if (std::fabs(a.ref->position.z - b.ref->position.z) <= floorSlack) return true;
+        }
+    }
+    return false;
 }
 
+bool HasSingleNearbyBarkCandidate() {
+    // Nearest speakable close, with at most one speakable in earshot — not "exactly one in the whole cell".
+    // SamePlace preferred; earshot still counts when parentCell is flaky (robots), matching TryAmbientBark.
+    TESObjectREFR* player = Player();
+    if (!player) return false;
+    const ActorInfo* nearest = nullptr;
+    std::size_t closeCount = 0;
+    for (const ActorInfo& a : NearbyActors(kBarkUnits, 64)) {
+        if (!a.ref || a.ref == player || a.dead || a.distance > kBarkUnits || !CreatureMaySpeak(a)) continue;
+        if (!SamePlace(a.ref, player) && a.distance > kCircleUnits) continue;
+        if (!nearest || a.distance < nearest->distance) nearest = &a;
+        if (a.distance <= kCircleUnits) ++closeCount;
+    }
+    return nearest && nearest->distance <= kBarkUnits && closeCount <= 1;
+}
+
+
+// One NPC stays where they are, so the engine can route the other to a fixed point on the navmesh.
+constexpr float kArrivalRange = 170.0f;
+constexpr std::uint64_t kWalkTimeout = 25000;
 void SendSceneGroup(Pending kind, const char* command, const std::vector<ActorInfo>& group);
 
-// Pick an anchor within earshot and recruit 1-2 free NPCs from up to 1500 units away.
-bool TryGather(std::uint64_t now) {
-    std::vector<ActorInfo> nearby = NearbyActors(2600.0f, 64);
-    const ActorInfo* anchor = nullptr;
-    for (const ActorInfo& a : nearby) {
-        if (a.dead || !a.ref || Sleeping(a.ref) || !CreatureMaySpeak(a) || a.distance > 1000.0f || a.refId == g_targetRef) continue;
-        if (!anchor || a.distance < anchor->distance) anchor = &a;
+const char* MeetingAvailability(const ActorInfo& a) {
+    if (!a.ref || !a.refId || a.dead) return "actor unavailable";
+    if (Sleeping(a.ref)) return "asleep";
+    if (a.refId == g_targetRef) return "talking to the player";
+    if (IsPlayerTeammate(a.ref) || g_aiFollowers.count(a.refId)) return "player companion";
+    return nullptr;
+}
+
+const char* WalkerBlock(const ActorInfo& a) {
+    if (Restrained(a.ref)) return "restrained";
+    if (g_releaseTravel.count(a.refId)) return "previous travel cleanup pending";
+    return nullptr;
+}
+
+// Same place and inside the room is enough. Distance, a wall, or a floor used to refuse the conversation.
+bool MeetingReady(const ActorInfo& a, const ActorInfo& b) {
+    if (!a.ref || !b.ref) return false;
+    if (!SamePlace(a.ref, b.ref)) return false;
+    return ActorDistance(a.ref, b.ref) <= kCircleUnits;
+}
+
+bool MeetingGroupReady(const std::vector<ActorInfo>& group) {
+    if (group.size() < 2) return false;
+    for (std::size_t i = 0; i < group.size(); ++i)
+        for (std::size_t j = i + 1; j < group.size(); ++j)
+            if (!MeetingReady(group[i], group[j])) return false;
+    return true;
+}
+
+bool StartConversationWalk(Pending kind, std::uint64_t now) {
+    const auto nearby = NearbyActors(6000.0f, 96);
+    struct Candidate {
+        const ActorInfo* actor;
+        const char* unavailable;
+        const char* walkBlocked;
+        Hearing hearing;
+        bool resting;
+    };
+    std::vector<Candidate> candidates;
+    for (const ActorInfo& actor : nearby) {
+        if (actor.dead || !actor.ref) continue;
+        const char* unavailable = MeetingAvailability(actor);
+        candidates.push_back({&actor, unavailable, unavailable ? unavailable : WalkerBlock(actor),
+                              PlayerHears(actor.ref, kOverhearUnits), Resting(actor.refId, now)});
     }
-    if (!anchor) return false;
-    std::vector<std::pair<float, const ActorInfo*>> pool;
-    for (const ActorInfo& a : nearby) {
-        if (&a == anchor || a.dead || !CreatureMaySpeak(a) || a.refId == g_targetRef) continue;
-        float d = ActorDistance(a.ref, anchor->ref);
-        if (d > 0.0f && d <= 1500.0f) pool.push_back({d, &a});
+
+    // Already together (incl. combat): start in place without Travel — combatants cannot walk over.
+    {
+        const ActorInfo* readyA = nullptr;
+        const ActorInfo* readyB = nullptr;
+        float bestReady = 1.0e9f;
+        for (const Candidate& aCand : candidates) {
+            if (aCand.unavailable) continue;
+            for (const Candidate& bCand : candidates) {
+                if (bCand.unavailable || bCand.actor->refId == aCand.actor->refId) continue;
+                if (!MeetingReady(*aCand.actor, *bCand.actor)) continue;
+                const float score = ActorDistance(aCand.actor->ref, bCand.actor->ref) +
+                                    (std::min)(aCand.actor->distance, bCand.actor->distance);
+                if (score >= bestReady) continue;
+                bestReady = score;
+                readyA = aCand.actor;
+                readyB = bCand.actor;
+            }
+        }
+        if (readyA && readyB) {
+            // The size is rolled here. The director used to see one pair because only people within
+            // 170 of that one anchor were kept, and anyone else in the room cancelled the start.
+            struct Near { const ActorInfo* actor; float dist; };
+            std::vector<Near> room{{readyA, 0.0f}, {readyB, ActorDistance(readyA->ref, readyB->ref)}};
+            bool grew = true;
+            while (grew) {
+                grew = false;
+                for (const Candidate& cand : candidates) {
+                    if (!cand.actor->ref || cand.unavailable) continue;
+                    bool already = false;
+                    for (const Near& m : room) if (m.actor->refId == cand.actor->refId) already = true;
+                    if (already) continue;
+                    for (const Near& m : room) {
+                        if (!MeetingReady(*m.actor, *cand.actor)) continue;
+                        room.push_back({cand.actor, ActorDistance(readyA->ref, cand.actor->ref)});
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+            if (room.size() > 2)
+                std::sort(room.begin() + 2, room.end(), [](const Near& a, const Near& b) { return a.dist < b.dist; });
+            const int cap = static_cast<int>((std::min)(room.size(), static_cast<std::size_t>(5)));
+            // A pair is the scene only when two people are here. Anyone else in the room joins.
+            const int want = cap;
+            std::vector<ActorInfo> cast;
+            for (int i = 0; i < want; ++i) cast.push_back(*room[static_cast<std::size_t>(i)].actor);
+            Log("Gather: in-place start %d of %u around %s", want, static_cast<unsigned>(room.size()), readyA->name.c_str());
+            const char* command = (kind == Pending::Radiant) ? "radiant_dialogue" : "listen_to_conversation";
+            SendSceneGroup(kind, command, cast);
+            return true;
+        }
     }
-    if (pool.empty()) return false;
-    std::sort(pool.begin(), pool.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-    int want = Rand(1, (std::min)(2, static_cast<int>(pool.size())));
-    if (!anchor->ref || Sleeping(anchor->ref)) return false;
-    g_gather = GatherState{};
-    g_gather.anchor = anchor->refId;
-    g_gather.startedAt = now;
-    g_gather.deadline = now + 25000;
-    bool any = false;
-    for (int i = 0; i < want; ++i) {
-        const ActorInfo* w = pool[i].second;
-        if (!w || !w->ref || w->dead || Sleeping(w->ref)) continue;
-        const bool fighting = InCombat(anchor->ref) || InCombat(w->ref);
-        if (pool[i].first <= kEarshotUnits) {
-            g_gather.walkers.push_back(w->refId);
-            g_gather.arrived.insert(w->refId);
-            any = true;
-            Log("Gather: %s stays beside %s (%.0f)", w->name.c_str(), anchor->name.c_str(), pool[i].first);
-        } else if (!fighting && !UsingFurniture(w->ref) && pool[i].first <= 1500.0f && SameInteriorCell(anchor->ref, w->ref)) {
-            if (GatherPairCooling(anchor->refId, w->refId)) {
-                Log("Gather: pair %s/%s cooling off after a failed walk", w->name.c_str(), anchor->name.c_str());
+
+    const ActorInfo* bestAnchor = nullptr;
+    const ActorInfo* bestWalker = nullptr;
+    std::vector<std::pair<const ActorInfo*, const ActorInfo*>> eligible;
+    const char* closestPairBlock = nullptr;
+    const ActorInfo* closestRejectedWalker = nullptr;
+    float rejectedScore = 1.0e9f;
+    bool waitingForCooldown = false;
+    for (const Candidate& anchorCandidate : candidates) {
+        const ActorInfo& anchor = *anchorCandidate.actor;
+        if (anchorCandidate.unavailable) continue;
+        for (const Candidate& walkerCandidate : candidates) {
+            const ActorInfo& walker = *walkerCandidate.actor;
+            if (walker.refId == anchor.refId) continue;
+            const float apart = ActorDistance(anchor.ref, walker.ref);
+            if (apart > kCircleUnits) continue;
+            const float score = apart + (UsingFurniture(anchor.ref) ? 0.0f : 100.0f);
+            const char* block = nullptr;
+            if (!SamePlace(anchor.ref, walker.ref)) block = "in a different cell or worldspace";
+            if (block) {
+                if (score < rejectedScore) {
+                    rejectedScore = score;
+                    closestPairBlock = block;
+                    closestRejectedWalker = &walker;
+                }
                 continue;
             }
-            g_gather.walkers.push_back(w->refId);
-            g_gather.walkerDist[w->refId] = pool[i].first;
-            Run(Ref(w->refId) + "StartConversation " + FormIdHex(anchor->refId) + " SentMeet");
-            any = true;
-            Log("Gather: %s walks to %s, who stays put (%.0f, interior)", w->name.c_str(), anchor->name.c_str(), pool[i].first);
+            eligible.push_back({&anchor, &walker});
         }
     }
-    if (!any) {
-        g_gather = GatherState{};
+    if (!eligible.empty()) {
+        const auto& pick = eligible[static_cast<std::size_t>(Rand(0, static_cast<int>(eligible.size() - 1)))];
+        bestAnchor = pick.first;
+        bestWalker = pick.second;
+    }
+    if (!bestWalker) {
+        if (waitingForCooldown) {
+            g_groupErrorUntil = 0;
+            g_nextRadiantAt = (std::max)(g_nextRadiantAt, now + 400);
+            return true;
+        }
+        if (candidates.size() < 2) return false;
+        std::string reason = "no available pair";
+        if (closestRejectedWalker) {
+            reason = DisplayActorName(*closestRejectedWalker) + ": " + closestPairBlock;
+        } else {
+            for (const Candidate& candidate : candidates)
+                if (candidate.unavailable) {
+                    reason = DisplayActorName(*candidate.actor) + ": " + candidate.unavailable;
+                    break;
+                }
+        }
+        const std::string message = "Conversation failed: " + reason;
+        if (message != g_groupError || now >= g_groupErrorUntil + 6000) {
+            unsigned shown = 0;
+            for (const Candidate& candidate : candidates) {
+                if (++shown > 8) break;
+                const ActorInfo& actor = *candidate.actor;
+                Log("Gather rejected: %s (%08X), %.0f from player, hearing=%s, anchor=%s, walker=%s",
+                    actor.name.c_str(), actor.refId, actor.distance, HearingText(candidate.hearing),
+                    candidate.unavailable ? candidate.unavailable : "available",
+                    candidate.walkBlocked ? candidate.walkBlocked : "available");
+            }
+        }
+        ShowGroupError(message, false);  // ambient — leave HIDDEN alone
+        g_nextRadiantAt = (std::max)(g_nextRadiantAt, now + 2000);
         return false;
     }
-    Log("Gather: anchor %s (%08X) dist=%.0f, %d walker(s), nearest %.0fu away", anchor->name.c_str(), anchor->refId,
-        anchor->distance, want, pool[0].first);
+    std::uint32_t markerId = 0;
+    if (!ConversationTravelMarker(&markerId)) {
+        ShowGroupError("Conversation failed: Sentient travel records are missing");
+        g_nextRadiantAt = (std::max)(g_nextRadiantAt, now + 6000);
+        return true;
+    }
+    const ActorInfo& anchor = *bestAnchor;
+    const ActorInfo& walker = *bestWalker;
+    if (!PutMeetingMarkerAt(ConversationTravelMarker(), anchor.ref)) {
+        // The marker did not land. The anchor stays put, and the conversation starts where these two already are.
+        Log("Gather: meeting marker stayed put; starting in place with %s and %s", anchor.name.c_str(), walker.name.c_str());
+        const char* command = (kind == Pending::Radiant) ? "radiant_dialogue" : "listen_to_conversation";
+        SendSceneGroup(kind, command, {anchor, walker});
+        return true;
+    }
+    g_groupErrorUntil = 0;
+    g_gather.active = true;
+    g_gather.anchor = anchor.refId;
+    std::vector<const ActorInfo*> extras;
+    std::vector<std::uint32_t> already;
+    for (const Candidate& cand : candidates) {
+        if (!cand.actor->ref || cand.unavailable) continue;
+        if (cand.actor->refId == anchor.refId || cand.actor->refId == walker.refId) continue;
+        if (!SamePlace(anchor.ref, cand.actor->ref) || !SameFloor(anchor, *cand.actor)) continue;
+        if (ActorDistance(anchor.ref, cand.actor->ref) > kCircleUnits) continue;
+        if (MeetingReady(anchor, *cand.actor)) {
+            already.push_back(cand.actor->refId);
+            continue;
+        }
+        if (cand.walkBlocked || cand.resting) continue;
+        extras.push_back(cand.actor);
+    }
+    std::shuffle(extras.begin(), extras.end(), g_rng);
+    std::shuffle(already.begin(), already.end(), g_rng);
+    g_gather.walkers.push_back(GatherWalker{walker.refId, 0, false});
+    for (const ActorInfo* extra : extras) {
+        if (g_gather.walkers.size() >= 4) break;
+        g_gather.walkers.push_back(GatherWalker{extra->refId, 0, false});
+    }
+    for (std::uint32_t id : already) {
+        if (g_gather.waiting.size() >= 4) break;
+        g_gather.waiting.push_back(id);
+    }
+    std::shuffle(g_gather.walkers.begin(), g_gather.walkers.end(), g_rng);
+    g_gather.kind = kind;
+    g_gather.startedAt = now;
+    g_gather.lastTick = now;
+    g_gather.nextCheck = now + 250;
+    g_gather.nextTraceAt = now;
+    HoldMember(anchor);
+    g_gather.anchorHeld = HeldByUs(anchor.refId);
+    Log("Gather: %s (%08X) will walk to %s (%08X), %.0f units apart", walker.name.c_str(), walker.refId,
+        anchor.name.c_str(), anchor.refId, ActorDistance(anchor.ref, walker.ref));
     return true;
 }
 
-void GatherTick(std::uint64_t now) {
-    ActorInfo anchor;
-    if (!FindActor(g_gather.anchor, anchor) || anchor.dead || anchor.distance > 1600.0f) {
-        Log("Gather: anchor gone or out of earshot; scene dropped");
-        GatherReset(true);
+void FailConversationWalk(const char* reason) {
+    const std::uint32_t walker = g_gather.walkers.empty() ? 0 : g_gather.walkers.front().id;
+    Log("Gather failed: anchor=%08X walkers=%u first=%08X: %s",
+        g_gather.anchor, static_cast<unsigned>(g_gather.walkers.size()), walker, reason);
+    NoteGatherFailed(g_gather.anchor, walker);
+    ReleaseGather();
+    g_nextRadiantAt = (std::max)(g_nextRadiantAt, NowMs() + 6000);
+    ShowGroupError(std::string("Walk failed: ") + reason);
+}
+
+void TickGather(std::uint64_t now) {
+    // Menus and frame stalls freeze the world, not the clock: move the walk timer past that time so a walker
+    // is never timed out while the game was paused (2026-12-13).
+    if (!IsGameMode()) {
+        if (g_gather.lastTick && now > g_gather.lastTick) g_gather.startedAt += now - g_gather.lastTick;
+        g_gather.lastTick = now;
         return;
     }
-    bool everyone = true;
-    bool stillMoving = false;
-    std::vector<ActorInfo> cast{anchor};
-    for (std::uint32_t id : g_gather.walkers) {
-        ActorInfo a;
-        if (!FindActor(id, a) || a.dead || !a.ref || !anchor.ref) continue;
-        float d = ActorDistance(a.ref, anchor.ref);
-        if (Sleeping(a.ref)) continue;
-        if (d <= kEarshotUnits || g_gather.arrived.count(id)) {
-            if (g_gather.arrived.insert(id).second)
-                Log("Gather: %s arrived (%.0fu from anchor) without moving the anchor", a.name.c_str(), d);
-            cast.push_back(a);
+    if (g_gather.lastTick && now > g_gather.lastTick + 750) {
+        const std::uint64_t paused = now - g_gather.lastTick - 250;
+        g_gather.startedAt += paused;
+        Log("Scene walk: game paused %llu ms; walk timer moved past it", static_cast<unsigned long long>(paused));
+    }
+    g_gather.lastTick = now;
+    if (now < g_gather.nextCheck) return;
+    g_gather.nextCheck = now + 250;
+    ActorInfo anchor;
+    if (!FindActor(g_gather.anchor, anchor) || MeetingAvailability(anchor)) {
+        FailConversationWalk("the anchor became unavailable");
+        return;
+    }
+    const std::uint64_t elapsed = now - g_gather.startedAt;
+    for (auto it = g_gather.walkers.begin(); it != g_gather.walkers.end();) {
+        ActorInfo walker;
+        if (!FindActor(it->id, walker) || MeetingAvailability(walker) || !SamePlace(anchor.ref, walker.ref)) {
+            if (it->issued) StopConversationTravel(it->id);
+            it = g_gather.walkers.erase(it);
         } else {
-            everyone = false;
-            const auto prev = g_gather.walkerDist.find(id);
-            const float last = prev == g_gather.walkerDist.end() ? d : prev->second;
-            const float delta = d > last ? d - last : last - d;
-            if (delta >= 30.0f) {
-                stillMoving = true;
-                g_gather.walkerDist[id] = d;
+            ++it;
+        }
+    }
+    if (g_gather.walkers.empty() && g_gather.waiting.empty()) {
+        FailConversationWalk("one of the NPCs became unavailable");
+        return;
+    }
+    if (now >= g_gather.nextTraceAt && !g_gather.walkers.empty()) {
+        ActorInfo walker;
+        FindActor(g_gather.walkers.front().id, walker);
+        Log("Gather trace: %u walkers, first=%s apart=%.0f anchor=%s",
+            static_cast<unsigned>(g_gather.walkers.size()), walker.name.c_str(),
+            walker.ref ? ActorDistance(anchor.ref, walker.ref) : -1.0f, anchor.name.c_str());
+        g_gather.nextTraceAt = now + 1000;
+    }
+    bool allHere = true;
+    for (const GatherWalker& order : g_gather.walkers) {
+        ActorInfo walker;
+        if (!FindActor(order.id, walker) || !MeetingReady(anchor, walker)) allHere = false;
+    }
+    if (allHere || elapsed >= kWalkTimeout) {
+        std::vector<ActorInfo> cast{anchor};
+        for (std::uint32_t id : g_gather.waiting) {
+            ActorInfo who;
+            if (cast.size() < 5 && FindActor(id, who) && who.ref && !MeetingAvailability(who) && MeetingReady(anchor, who))
+                cast.push_back(who);
+        }
+        for (const GatherWalker& order : g_gather.walkers) {
+            ActorInfo who;
+            if (cast.size() < 5 && FindActor(order.id, who) && who.ref && MeetingReady(anchor, who))
+                cast.push_back(who);
+        }
+        if (cast.size() < 2) {
+            FailConversationWalk("NPCs could not reach each other");
+            return;
+        }
+        Log("Gather: %u people reached %s", static_cast<unsigned>(cast.size() - 1), anchor.name.c_str());
+        const Pending kind = g_gather.kind;
+        ReleaseGather(false);
+        g_sceneRound = 0;
+        g_radiantRounds = kind == Pending::Radiant ? 1 : 0;
+        SendSceneGroup(kind, kind == Pending::Radiant ? "radiant_conversation" : "listen_to_conversation", cast);
+        return;
+    }
+    if (elapsed >= kWalkTimeout) return;
+    // An anchor can leave furniture after gathering starts. Hold them once they
+    // stand and refresh the route if they have moved from the original marker.
+    if (!g_gather.anchorHeld && !UsingFurniture(anchor.ref) && !Restrained(anchor.ref)) {
+        HoldMember(anchor);
+        g_gather.anchorHeld = HeldByUs(anchor.refId);
+        if (g_gather.anchorHeld) {
+            std::uint32_t markerId = 0;
+            TESObjectREFR* marker = ConversationTravelMarker(&markerId);
+            if (!SamePlace(marker, anchor.ref) || ActorDistance(marker, anchor.ref) > 32.0f) {
+                if (!PutMeetingMarkerAt(marker, anchor.ref)) {
+                    FailConversationWalk("could not reposition the meeting marker after the anchor moved");
+                    return;
+                }
+                for (GatherWalker& order : g_gather.walkers) {
+                    if (order.issued && !Run(Ref(order.id) + "RemoveScriptPackage")) {
+                        FailConversationWalk("could not restart Travel after the anchor moved");
+                        return;
+                    }
+                    order.issued = false;
+                }
+                g_gather.startedAt = now;
+                g_gather.lastTick = now;
+                Log("Gather: refreshed marker %08X for anchor=%08X walkers=%u",
+                    markerId, anchor.refId, static_cast<unsigned>(g_gather.walkers.size()));
             }
         }
     }
-    if (!everyone && now >= g_gather.deadline && stillMoving && g_gather.startedAt != 0 && now - g_gather.startedAt < 90000) {
-        g_gather.deadline = now + 15000;
-        Log("Gather: walker still moving; wait extended");
-        return;
-    }
-    if (!everyone && now < g_gather.deadline) return;
-    if (cast.size() < 2) {
-        Log("Gather: nobody arrived within 25 s; scene dropped");
-        for (std::uint32_t id : g_gather.walkers) NoteGatherFailed(anchor.refId, id);
-        GatherReset(true);
-        return;
-    }
-    Log("Gather: %u actors met; starting the conversation", static_cast<unsigned>(cast.size()));
-    GatherReset(false);
-    g_sceneRound = 0;
-    g_radiantRounds = 1;
-    SendSceneGroup(Pending::Radiant, "radiant_conversation", cast);
-}
-
-bool GroupHeard(const std::vector<ActorInfo>& group);
-
-// --- Forced conversations (2026-12-07, the user: "FORCE THE NPCS TO DO WHAT WE WANT", "2-5 NPCs", and the time to
-// start one "as low as possible"). With listen-in on and no circle already talking where the player hears it, the mod
-// makes one: the nearest NPC the player hears stays where they are and one to four others join, those already beside
-// them or seated within talking distance from where they are, anyone else standing by walking over (StartConversation
-// <anchor> SentMeet). The scene is asked for at once, so the AI writes while they walk; a line of someone still on the
-// way waits for them. Seated NPCs keep their seats, the player's companions are left alone, and everyone standing is
-// held until the conversation ends (HoldCircle).
-constexpr float kForceAnchorUnits = 1000.0f;  // the anchor: the nearest NPC the player hears, within this
-constexpr float kForceWalkUnits = 1200.0f;    // others walk over from up to this far from the anchor
-
-bool FreeToTalk(const ActorInfo& a, std::uint64_t now) {
-    return a.ref && !a.dead && !a.creature && CreatureMaySpeak(a) && !Sleeping(a.ref) && !InCombat(a.ref) &&
-           a.refId != g_targetRef && !IsPlayerTeammate(a.ref) && !g_aiFollowers.count(a.refId) && !Resting(a.refId, now);
-}
-
-bool ForceConversation(std::uint64_t now) {
-    const std::vector<ActorInfo> nearby = NearbyActors(kForceAnchorUnits + kForceWalkUnits, 64);
-    const ActorInfo* anchor = nullptr;
-    for (const ActorInfo& a : nearby)
-        if (a.distance <= kForceAnchorUnits && (!anchor || a.distance < anchor->distance) && FreeToTalk(a, now) &&
-            PlayerHears(a.ref, kOverhearUnits) == Hearing::Heard)
-            anchor = &a;
-    if (!anchor) return false;
-    struct Pick {
-        const ActorInfo* who;
-        float apart;
-        bool walks;
-    };
-    std::vector<Pick> pool;
-    for (const ActorInfo& a : nearby) {
-        if (&a == anchor || !FreeToTalk(a, now)) continue;
-        float apart = 0.0f;
-        try {
-            apart = ActorDistance(a.ref, anchor->ref);
-        } catch (...) {
-            continue;
+    bool packagePending = false;
+    for (const GatherWalker& order : g_gather.walkers) if (!order.issued) packagePending = true;
+    if (packagePending) {
+        std::uint32_t markerId = 0;
+        TESObjectREFR* marker = ConversationTravelMarker(&markerId);
+        const bool markerSamePlace = marker && SamePlace(marker, anchor.ref);
+        const float markerDistance = marker ? ActorDistance(marker, anchor.ref) : 999999.0f;
+        if (!marker || !markerSamePlace || markerDistance > 32.0f) {
+            if (elapsed >= 2000) {
+                Log("Gather marker not on the anchor: marker=%08X distance=%.0f; starting with who is already here",
+                    markerId, markerDistance);
+                std::vector<ActorInfo> here{anchor};
+                for (const GatherWalker& order : g_gather.walkers) {
+                    ActorInfo who;
+                    if (here.size() < 5 && FindActor(order.id, who) && who.ref && MeetingReady(anchor, who))
+                        here.push_back(who);
+                }
+                const Pending kind = g_gather.kind;
+                ReleaseGather(false);
+                if (here.size() >= 2)
+                    SendSceneGroup(kind, kind == Pending::Radiant ? "radiant_conversation" : "listen_to_conversation", here);
+            }
+            return;
         }
-        if (apart <= kEarshotUnits && Together(a, *anchor)) {
-            pool.push_back({&a, apart, false});  // already beside them
-        } else if (UsingFurniture(a.ref)) {
-            if (Together(a, *anchor)) pool.push_back({&a, apart, false});  // joins from their seat
-        } else if (apart <= kForceWalkUnits && !Restrained(a.ref) && SamePlace(a.ref, anchor->ref) &&
-                   !GatherPairCooling(anchor->refId, a.refId)) {
-            pool.push_back({&a, apart, true});
+        for (std::size_t i = 0; i < g_gather.walkers.size(); ++i) {
+            GatherWalker& order = g_gather.walkers[i];
+            if (order.issued) continue;
+            const std::uint32_t packageId = ConversationTravelPackageId(static_cast<int>(i));
+            if (!packageId) {
+                Log("Gather: no distinct travel package for %08X", order.id);
+                continue;
+            }
+            if (!Run(Ref(order.id) + "AddScriptPackage " + FormIdHex(packageId))) {
+                FailConversationWalk("the game rejected the Travel package");
+                return;
+            }
+            order.packageId = packageId;
+            order.issued = true;
+            Log("Gather: Travel package %s requested for %08X", FormIdHex(packageId).c_str(), order.id);
+        }
+    } else if (elapsed >= 3500) {
+        for (auto it = g_gather.walkers.begin(); it != g_gather.walkers.end();) {
+            ActorInfo walker;
+            if (!FindActor(it->id, walker) || !walker.ref) {
+                ++it;
+                continue;
+            }
+            if (it->issued && !ConversationTravelActive(walker.ref, it->packageId) &&
+                ActorDistance(anchor.ref, walker.ref) > kArrivalRange) {
+                Log("Gather: travel package not current for %08X; leaving them out", it->id);
+                StopConversationTravel(it->id);
+                it = g_gather.walkers.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
-    if (pool.empty()) return false;
-    std::sort(pool.begin(), pool.end(), [](const Pick& x, const Pick& y) {
-        return x.walks != y.walks ? !x.walks : x.apart < y.apart;  // those already there first, then the nearest
-    });
-    const int others = Rand(1, (std::min)(4, static_cast<int>(pool.size())));
-    std::vector<ActorInfo> cast{*anchor};
-    ForcedCast forced;
-    forced.anchor = anchor->refId;
-    for (int i = 0; i < others; ++i) {
-        cast.push_back(*pool[i].who);
-        if (pool[i].walks) forced.coming.insert(pool[i].who->refId);
-    }
-    for (std::uint32_t id : forced.coming) Run(Ref(id) + "StartConversation " + FormIdHex(anchor->refId) + " SentMeet");
-    Log("Forced conversation: %s (%.0f from the player) and %d other(s), %u walking over", anchor->name.c_str(),
-        anchor->distance, others, static_cast<unsigned>(forced.coming.size()));
-    g_forcedCast = std::move(forced);
-    g_sceneRound = 0;
-    SendSceneGroup(Pending::Listen, "listen_to_conversation", cast);
-    return true;
 }
 
-void SendScene(Pending kind, const char* command, bool isContinue, bool fromKey = false) {
+void SendScene(Pending kind, const char* command, bool isContinue) {
+    if (IsGroupScene(kind) && !g_listenWanted) return;
+    if (g_gather.active || (g_circle.request && !g_circle.ended)) return;
     std::string prev = "[";
     for (size_t i = 0; i < g_sceneGroup.size(); ++i) prev += (i ? "," : "") + JsonStr(FormIdHex(g_sceneGroup[i].baseId));
     prev += "]";
     auto candidateGroups = CollectCandidateGroups(kOverhearUnits);
     candidateGroups.erase(std::remove_if(candidateGroups.begin(), candidateGroups.end(),
-                                         [](const std::vector<ActorInfo>& g) { return !GroupHeard(g); }),
+                                         [](const std::vector<ActorInfo>& g) { return !MeetingGroupReady(g); }),
                           candidateGroups.end());
     std::vector<ActorInfo> group;
     if (!candidateGroups.empty()) group = candidateGroups[0];
-    else if (kind == Pending::Listen && ForceConversation(NowMs())) return;  // gathered a conversation and sent it
-    else group = CollectGroup(kOverhearUnits, 1);
-    if (!group.empty() && !GroupHeard(group)) group.clear();
-    if (group.empty()) {
-        // Nobody the player can hear. Listen-in is the player's switch and stays on; the tick looks again shortly.
-        if (kind == Pending::Listen && fromKey) HudMessage("Nobody in earshot yet.", 2.0f);
-        const std::uint64_t later = NowMs() + Secs(3, 5);
-        if (g_nextRadiantAt < later) g_nextRadiantAt = later;
+    else if (!isContinue && StartConversationWalk(kind, NowMs())) return;
+    else {
+        const bool nearbyPair = NearbyPairBlocksBarks();
+        if (kind == Pending::Listen || isContinue || nearbyPair)
+            ShowGroupError(nearbyPair ? "Conversation failed: nearby NPCs could not form a group"
+                                      : "Conversation failed: no group in earshot",
+                           false);  // ambient — leave HIDDEN alone
+        g_nextRadiantAt = (std::max)(g_nextRadiantAt, NowMs() + Secs(2, 4));
+        if (kind == Pending::Radiant) g_radiantRounds = 0;
         return;
     }
+    g_groupErrorUntil = 0;
     g_sceneGroup = group;
     g_sceneHeard.clear();
-    Begin(kind, BasePayload(command) + ",\"participants\":" + ParticipantsJson(group) +
+    if (!DispatchWorld(kind, BasePayload(command) + ",\"participants\":" + ParticipantsJson(group) +
                     ",\"candidate_groups\":" + CandidateGroupsJson(candidateGroups) +
                     ",\"scene_round\":" + std::to_string(g_sceneRound) +
                     ",\"is_continue\":" + (isContinue ? "true" : "false") + ",\"previous_participants\":" + prev +
+                    ",\"in_combat\":" + (GroupOrPlayerInCombat(group) ? "true" : "false") +
                     ",\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" + HeardNearbyJson(kOverhearUnits) +
-                    (isContinue ? "" : ",\"quick_start\":true") + "}");
-    BindSceneCircle(g_requestId, group, candidateGroups);
+                    (isContinue ? "" : ",\"quick_start\":true") + "}")) {
+        g_sceneGroup.clear();
+        return;
+    }
+    BindSceneCircle(g_sceneRequest, group, candidateGroups);
     ++g_sceneRound;
+    if (kind == Pending::Radiant && !isContinue) g_radiantRounds = 1;
 }
 
 void SendSceneGroup(Pending kind, const char* command, const std::vector<ActorInfo>& group) {
@@ -1537,13 +2159,38 @@ void SendSceneGroup(Pending kind, const char* command, const std::vector<ActorIn
     g_sceneHeard.clear();
     std::vector<std::vector<ActorInfo>> groups{group};
     // quick_start: the daemon skips its director's extra AI call; forced_cast: these people were gathered for it.
-    const bool forced = g_forcedCast.anchor != 0;
-    Begin(kind, BasePayload(command) + ",\"participants\":" + ParticipantsJson(group) +
+    if (!DispatchWorld(kind, BasePayload(command) + ",\"participants\":" + ParticipantsJson(group) +
                     ",\"candidate_groups\":" + CandidateGroupsJson(groups) + ",\"scene_round\":0,\"is_continue\":false" +
-                    ",\"previous_participants\":[],\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" +
-                    NearbyJson(1500.0f) + ",\"quick_start\":true" + (forced ? ",\"forced_cast\":true" : "") + "}");
-    BindSceneCircle(g_requestId, group);
+                    ",\"previous_participants\":[],\"in_combat\":" + (GroupOrPlayerInCombat(group) ? "true" : "false") +
+                    ",\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" +
+                    NearbyJson(1500.0f) + ",\"quick_start\":true,\"forced_cast\":true}")) {
+        g_sceneGroup.clear();
+        return;
+    }
+    BindSceneCircle(g_sceneRequest, group);
     ++g_sceneRound;
+    if (kind == Pending::Radiant) g_radiantRounds = 1;
+}
+
+bool BeginListenContinue(const std::vector<ActorInfo>& cast, int nextRound) {
+    if (cast.size() < 2 || nextRound < 2) return false;
+    std::string prev = "[";
+    for (size_t i = 0; i < cast.size(); ++i) prev += (i ? "," : "") + JsonStr(FormIdHex(cast[i].baseId));
+    prev += "]";
+    g_sceneGroup = cast;
+    g_sceneHeard.clear();
+    g_sceneRound = nextRound;
+    if (!DispatchWorld(Pending::Listen, BasePayload("listen_to_conversation") + ",\"participants\":" + ParticipantsJson(cast) +
+                                ",\"candidate_groups\":" + CandidateGroupsJson({cast}) +
+                                ",\"scene_round\":" + std::to_string(nextRound) +
+                                ",\"is_continue\":true,\"previous_participants\":" + prev +
+                                ",\"in_combat\":" + (GroupOrPlayerInCombat(cast) ? "true" : "false") +
+                                ",\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" +
+                                HeardNearbyJson(kOverhearUnits) + "}")) {
+        return false;
+    }
+    BindSceneCircle(g_sceneRequest, cast);
+    return true;
 }
 
 void OnTalk() {
@@ -1556,8 +2203,9 @@ void OnTalk() {
         hasTarget = nearest && Describe(nearest, target) && !target.dead;
     }
     if (hasTarget && (target.dead || !target.ref || Sleeping(target.ref))) hasTarget = false;
-    const bool joining = g_gather.anchor != 0 || g_radiantRounds > 0 ||
-                         (g_sceneGroup.size() >= 2 && (g_pending == Pending::Radiant || g_pending == Pending::Listen));
+    const bool joining = g_gather.active || g_radiantRounds > 0 || g_sideId != 0 ||
+                         (g_sceneGroup.size() >= 2 && (g_pending == Pending::Radiant || g_pending == Pending::Listen ||
+                                                       IsGroupScene(g_sideKind)));
     const char* greet = joining ? "You were in a conversation. The player just stepped in. Pause and answer them."
                                 : "Greet the player.";
     if (g_targetRef) {
@@ -1614,6 +2262,7 @@ void OnMic() {
             g_sceneGroup.clear();
             StopAllLines();
             Stage(a.refId, true);
+            if (g_targetRef != a.refId || !(a.refId)) { g_tradeRef = 0; g_requested.clear(); g_offered.clear(); }
             g_targetRef = a.refId;
             g_targetName = DisplayActorName(a);
             g_targetVoice = a.voiceTypeId;
@@ -1631,19 +2280,34 @@ void OnMic() {
 
 void OnListen() {
     ShowPrivacyOnce();
-    if (g_listenMode) {
+    if (g_listenWanted) {
         g_listenWanted = false;
         g_listenMode = false;
-        HudMessage("Listen-in off.", 1.5f);
+        g_groupErrorUntil = 0;
+        if (g_gather.active) ReleaseGather();
+        if (g_circle.request) EndSceneCircle("Listen disabled");
+        ReleaseHeldActors();
+        g_radiantRounds = 0;
+        if (IsGroupScene(g_pending)) {
+            CancelActive();
+            g_pending = Pending::None;
+        }
+        if (g_sideId && IsGroupScene(g_sideKind)) AbandonWorldTalk("Listen-in turned off");
+        g_circle = SceneCircle{};
+        g_streamedSentences = false;
+        g_sceneGroup.clear();
+        g_sceneRound = 0;
+        // The persistent corner indicator already shows this state. Do not use QueueUIMessage here:
+        // the vanilla top-center HIDDEN/DETECTED text occupies the same band and the two labels overlap.
         return;
     }
-    if (g_targetRef) EndConversation(true);
+    if (g_targetRef || IsPlayerTurn(g_pending)) { g_listenWanted = true; return; }
     g_listenWanted = true;
     g_listenMode = true;
     g_sceneRound = 0;
     g_sceneGroup.clear();
-    HudMessage("Listen-in on: you will overhear nearby talk.", 2.0f);
-    SendScene(Pending::Listen, "listen_to_conversation", false, true);
+    // The persistent corner indicator already shows this state; keep the vanilla stealth/status band clear.
+    SendScene(Pending::Listen, "listen_to_conversation", false);
 }
 
 // O: speak to NPCs (Morrowind parity). The player's character says one line written from their race,
@@ -1652,6 +2316,7 @@ void OnListen() {
 void OnPlayerSpeak() {
     ShowPrivacyOnce();
     if (g_pending == Pending::Dialogue || g_pending == Pending::PlayerSpeak || g_pending == Pending::Describe) return;
+    ReleaseGather();
     if (g_pending == Pending::Mic) {
         IpcSend(BasePayload("cancel_microphone_listen") + "}");
         g_micDeadlineMs = 0;
@@ -1666,11 +2331,33 @@ void OnPlayerSpeak() {
                        CurrentTarget(partner);
     const std::string partnerId = aimed ? FormIdHex(partner.baseId) : std::string();
     const std::string targetRef = aimed ? FormIdHex(partner.refId) : std::string();
+    // Auto Talk negotiates 2-5 exact eligible native NPC references; every selected speaker gets two turns.
+    g_autoTalkActors.clear();
+    g_autoTalkRequest = 0;
+    const auto eligible = [](const ActorInfo& a, float limit) {
+        return a.ref && a.ref != Player() && a.refId && !a.dead && !a.creature &&
+               !a.name.empty() && !Sleeping(a.ref) && a.distance <= limit && PlayerHears(a.ref, limit) == Hearing::Heard;
+    };
+    if (aimed && eligible(partner, 1500.0f)) g_autoTalkActors.push_back(partner.refId);
+    for (const ActorInfo& a : NearbyActors(1000.0f, 48)) {
+        if (g_autoTalkActors.size() == 5) break;
+        if (!eligible(a, 1000.0f)) continue;
+        if (std::find(g_autoTalkActors.begin(), g_autoTalkActors.end(), a.refId) == g_autoTalkActors.end())
+            g_autoTalkActors.push_back(a.refId);
+    }
+    std::string autoCapability;
+    if (g_autoTalkActors.size() >= 2 && g_autoTalkActors.size() <= 5) {
+        autoCapability = ",\"auto_talk_turns\":" + std::to_string(2 * (g_autoTalkActors.size() + 1)) + ",\"auto_talk_actor_ids\":[";
+        for (size_t i = 0; i < g_autoTalkActors.size(); ++i)
+            autoCapability += (i ? "," : "") + JsonStr(FormIdHex(g_autoTalkActors[i]));
+        autoCapability += "]";
+    } else g_autoTalkActors.clear();
     Begin(Pending::PlayerSpeak, BasePayload("player_speak") + ",\"mode\":\"player_speak\",\"prompt\":\"__AUTO_SPEAK__\",\"npc\":" +
                                     JsonStr(PlayerName()) + ",\"npc_id\":\"player\",\"entity_type\":\"Player\",\"partner_id\":" +
                                     JsonStr(partnerId) + ",\"target_ref_id\":" + JsonStr(targetRef) +
                                     ",\"player_data\":" + PlayerDataJson() +
-                                    ",\"nearby_entities\":" + NearbyJson(1500.0f) + "}");
+                                    ",\"nearby_entities\":" + NearbyJson(1500.0f) + autoCapability + "}");
+    if (!g_autoTalkActors.empty()) g_autoTalkRequest = g_requestId;
     HudMessage(PlayerName() + " is thinking...", 1.5f);
 }
 
@@ -1696,33 +2383,54 @@ std::string ItemNames(const std::vector<Item>& items) {
 }
 
 void OnAcceptOrDecline(bool accept) {
-    ActorInfo target;
-    bool haveTarget = CurrentTarget(target);
-    std::vector<Item>& list = !g_requested.empty() ? g_requested : g_offered;
+    const bool requested = !g_requested.empty();
+    const std::vector<Item> list = requested ? g_requested : g_offered;
     if (list.empty()) return;
-    bool requested = !g_requested.empty();
-    std::string names = ItemNames(list);
-    if (accept) {
-        for (const Item& it : list) {
-            std::string fid = LookupItemFormId(it.id);
-            if (fid.empty()) {
-                HudMessage("Unknown item: " + it.id, 2.5f);
-                continue;
-            }
-            std::string n = std::to_string(it.count);
-            if (requested) {
-                Run("player.RemoveItem " + fid + " " + n);
-                if (haveTarget) Run(Ref(target.refId) + "AddItem " + fid + " " + n);
-            } else {
-                Run("player.AddItem " + fid + " " + n);
-                if (haveTarget) Run(Ref(target.refId) + "RemoveItem " + fid + " " + n);
-            }
-        }
-    }
-    HudMessage(std::string(accept ? (requested ? "Handed over " : "Accepted ") : (requested ? "Refused to give " : "Declined ")) + names, 2.5f);
+    const std::uint32_t proposalActor = g_tradeRef;
+    // Consume the pending proposal once even when it has become stale.
+    g_tradeRef = 0;
     g_requested.clear();
     g_offered.clear();
-    if (!haveTarget) return;
+    ActorInfo target;
+    if (!proposalActor || !CurrentTarget(target) || target.refId != proposalActor || !target.ref || !Player()) {
+        Log("Item exchange rejected: missing or changed proposal actor");
+        HudMessage("Exchange expired: conversation target changed.", 2.5f);
+        return;
+    }
+    const std::string names = ItemNames(list);
+    auto reject = [](const char* why) {
+        Log("Item exchange rejected or incomplete: %s", why);
+        HudMessage(std::string("Exchange not confirmed: ") + why, 3.0f);
+    };
+    if (accept) {
+        TESObjectREFR* source = requested ? Player() : target.ref;
+        auto stock = [](TESObjectREFR* actor) {
+            std::map<std::uint32_t, std::int64_t> counts;
+            for (const InvItem& row : ActorItems(actor))
+                if (row.formId && row.count > 0) counts[row.formId] += row.count;
+            return counts;
+        };
+        auto available = stock(source);
+        std::map<std::uint32_t, std::int64_t> totals;
+        for (const Item& it : list) {
+            const std::string fid = LookupItemFormId(it.id);
+            if (fid.empty() || it.count <= 0 || it.count > 10000) {
+                reject("invalid item or quantity");
+                return;
+            }
+            const std::uint32_t form = static_cast<std::uint32_t>(std::strtoul(fid.c_str(), nullptr, 16));
+            if (!form || (totals[form] += it.count) > 10000 || totals[form] > available[form]) {
+                reject("source stock unavailable");
+                return;
+            }
+        }
+        // Read-only preflight passed. The current bridge has only two unrelated
+        // console mutations; neither atomic movement nor verified compensation
+        // is supported. Fail closed rather than mint or lose inventory.
+        reject("atomic native item transfer not yet verified");
+        return;
+    }
+    HudMessage(std::string(accept ? (requested ? "Handed over " : "Accepted ") : (requested ? "Refused to give " : "Declined ")) + names, 2.5f);
     std::string prompt = accept ? (requested ? "The player handed over " + names + " to you." : "The player accepted " + names + " from you.")
                                 : (requested ? "The player refused to give you " + names + "." : "The player declined " + names + " offered by you.");
     SendDialogue(target, prompt);
@@ -1840,7 +2548,12 @@ void ApplyActions(const JsonValue& actions, std::uint32_t actorRef) {
 
 void ReadItems(const JsonValue& list, std::vector<Item>& out) {
     for (const JsonValue& it : list.items) {
-        Item item{it["id"].Str(), static_cast<int>(it["count"].Num(1))};
+        const double count = it["count"].Num(0);
+        if (!std::isfinite(count) || count <= 0.0 || count > 10000.0 || std::floor(count) != count) {
+            Log("IPC item transfer rejected: invalid quantity");
+            continue;
+        }
+        Item item{it["id"].Str(), static_cast<int>(count)};
         if (!item.id.empty()) out.push_back(item);
     }
 }
@@ -1876,6 +2589,22 @@ const ActorInfo* SpeakerFor(const std::string& name, const std::string& speakerI
     }
     std::string nameLow = Lower(name);
     if (!nameLow.empty()) {
+        const ActorInfo* exactOnly = nullptr;
+        int exactCount = 0;
+        for (const ActorInfo& a : pool) {
+            std::string disp = Lower(DisplayActorName(a));
+            std::string raw = Lower(a.name);
+            if (nameLow == disp || nameLow == raw) {
+                exactOnly = &a;
+                ++exactCount;
+            }
+        }
+        if (exactCount == 1) return exactOnly;
+        if (exactCount > 1 && sid.empty()) {
+            Log("Speaker ambiguous: %d loaded actors share the name '%s'; attach speaker_id",
+                exactCount, name.c_str());
+            return nullptr;
+        }
         for (const ActorInfo& a : pool) {
             std::string disp = Lower(DisplayActorName(a));
             std::string raw = Lower(a.name);
@@ -1927,7 +2656,7 @@ bool GroupHeard(const std::vector<ActorInfo>& group) {
 // worldTalk (barks, scenes): a line whose speaker is not loaded near the player is dropped. It used to play as a
 // flat desktop WAV, so people in another cell were heard as if standing next to the player.
 std::uint32_t QueueSentence(const JsonValue& s, const std::string& fallbackSpeaker, const std::vector<ActorInfo>& pool, bool toPlayer,
-                            bool worldTalk = false, bool groupScene = false) {
+                            bool worldTalk = false, std::uint32_t sceneRequest = 0) {
     if (std::string notice = s["notice"].Str(); !notice.empty()) {
         Log("Voice notice: %s", notice.c_str());
         HudMessage(notice, 3.0f);
@@ -1941,7 +2670,7 @@ std::uint32_t QueueSentence(const JsonValue& s, const std::string& fallbackSpeak
     line.toPlayer = toPlayer;
     line.worldTalk = worldTalk;
     line.lineKey = s["line_key"].Str();
-    if (groupScene) line.sceneRequest = g_requestId;
+    line.sceneRequest = sceneRequest;
     if (!line.speaker.empty()) {
         ActorInfo outside;
         const ActorInfo* who = SpeakerFor(line.speaker, s["speaker_id"].Str(), pool, &outside);
@@ -1967,7 +2696,7 @@ std::uint32_t QueueSentence(const JsonValue& s, const std::string& fallbackSpeak
     }
     if (worldTalk && line.speakerRefId) {
         Hearing why = Hearing::Heard;
-        // A line of a scene under way is queued wherever the player is: its NPC says it, heard or not.
+        // Check before queueing; WorldLineFate checks again immediately before playback.
         if (SceneLineFate(line.speakerRefId, line.sceneRequest, why) == LineFate::Dropped) {
             Log("World talk line dropped: %s is not heard (%s)", line.speaker.c_str(), HearingText(why));
             ReportLine(line.lineKey, LineFate::Dropped);
@@ -1987,7 +2716,7 @@ std::uint32_t QueueSentence(const JsonValue& s, const std::string& fallbackSpeak
 
 // The director can switch casts. Keep the speakers we've resolved so later lines can still find them.
 void AdoptSceneSpeaker(Pending kind, std::uint32_t refId) {
-    if (!refId || (kind != Pending::Listen && kind != Pending::Radiant)) return;
+    if (!refId || !IsGroupScene(kind)) return;
     if (std::find(g_sceneHeard.begin(), g_sceneHeard.end(), refId) == g_sceneHeard.end()) g_sceneHeard.push_back(refId);
     for (const ActorInfo& a : g_sceneGroup)
         if (a.refId == refId) return;
@@ -2041,6 +2770,15 @@ void ApplyListenDirectorResult(const JsonValue& v, const std::vector<ActorInfo>&
 // A refusal ends the scene and leaves world talk quiet for the requested retry interval.
 void WorldTalkRefused(Pending kind, const JsonValue& v) {
     double retry = v["retry_after"].Num(0.0);
+    if (kind == Pending::Bark) {
+        // Skipped bark must not burn the full post-success cooldown or QuietWorldTalk(20s default).
+        if (g_barkRef) g_barkCooldown[g_barkRef] = 0;
+        if (retry <= 0.0) retry = static_cast<double>(kBarkRetryMs) / 1000.0;
+        if (retry > 12.0) retry = 12.0;
+        g_nextBarkAt = NowMs() + static_cast<std::uint64_t>(retry * 1000.0);
+        Log("World talk skipped kind=%d reason=%s retry=%.0fs", static_cast<int>(kind), v["reason"].Str().c_str(), retry);
+        return;
+    }
     if (retry <= 0.0) retry = 20.0;
     if (retry > 120.0) retry = 120.0;
     QuietWorldTalk(static_cast<std::uint64_t>(retry * 1000.0));
@@ -2053,7 +2791,86 @@ void WorldTalkRefused(Pending kind, const JsonValue& v) {
     Log("World talk skipped kind=%d reason=%s retry=%.0fs", static_cast<int>(kind), v["reason"].Str().c_str(), retry);
 }
 
+void HandleWorldFrame(const IpcFrame& f) {
+    if (g_sideAbandoned) {
+        DropFrameLines(f.json);
+        if (f.last) {
+            g_sideId = 0;
+            g_sideStreamed = false;
+            g_sideAbandoned = false;
+        }
+        return;
+    }
+    if (!f.error.empty() || f.json.empty()) {
+        if (f.last) {
+            if (!f.error.empty())
+                Log("World talk failed req=%u kind=%d: %s; solution=check the AI daemon and configured model, then leave Listen-in enabled to retry",
+                    f.requestId, static_cast<int>(g_sideKind), f.error.c_str());
+            else
+                Log("World talk failed req=%u kind=%d: daemon returned an empty final frame; solution=check the AI daemon log and model response",
+                    f.requestId, static_cast<int>(g_sideKind));
+            g_sideId = 0;
+            g_sideStreamed = false;
+        }
+        return;
+    }
+    JsonValue v;
+    if (!ParseJson(f.json, v)) {
+        if (f.last) {
+            g_sideId = 0;
+            g_sideStreamed = false;
+        }
+        return;
+    }
+    const Pending kind = g_sideKind;
+    if (v["status"].Str() == "skipped") {
+        WorldTalkRefused(kind, v);
+        if (f.last) {
+            g_sideId = 0;
+            g_sideStreamed = false;
+        }
+        return;
+    }
+    std::vector<ActorInfo> pool = SpeakerPool(kind);
+    if (kind == Pending::Listen && f.last) ApplyListenDirectorResult(v, pool);
+    const std::string speaker = v["display_name"].Str();
+    if (IsGroupScene(kind) && v["bark"].Truthy() && g_sceneGroup.size() >= 2)
+        Log("AI proposed a solo bark for forced scene req=%u; coercing it to group dialogue", f.requestId);
+    const std::uint32_t sceneRequest = IsGroupScene(kind) ? f.requestId : 0;
+    if (!v["sentence"].IsNull()) {
+        g_sideStreamed = true;
+        AdoptSceneSpeaker(kind, QueueSentence(v["sentence"], speaker, pool, false, IsSceneKind(kind), sceneRequest));
+    }
+    if (!f.last) return;
+    // Streamed lines were already queued. The final frame repeats them in
+    // "lines", and playing that list makes the NPC say the scene twice.
+    if (!g_sideStreamed) {
+        const JsonValue& lineList = v["sentences"].Size() > 0 ? v["sentences"] : v["lines"];
+        for (const JsonValue& s : lineList.items)
+            AdoptSceneSpeaker(kind, QueueSentence(s, speaker, pool, false, IsSceneKind(kind), sceneRequest));
+        if (lineList.Size() == 0 && !v["reply"].Str().empty()) {
+            JsonValue one;
+            one.type = JsonValue::Type::Object;
+            one.fields["speaker"] = v["display_name"];
+            one.fields["text"] = v["reply"];
+            one.fields["audio_file"] = v["audio_file"];
+            one.fields["audio_duration"] = v["audio_duration"];
+            one.fields["line_key"] = v["line_key"];
+            QueueSentence(one, speaker, pool, false, IsSceneKind(kind), sceneRequest);
+        }
+    }
+    if (kind == Pending::Bark) ApplyActions(v["actions"], g_barkRef);
+    else if (kind == Pending::Radiant && v["scene_complete"].Truthy()) g_radiantRounds = kMaxRadiantRounds;
+    g_sideId = 0;
+    g_sideStreamed = false;
+    Log("World talk finished kind=%d", static_cast<int>(kind));
+}
+
 void HandleFrame(const IpcFrame& f) {
+    if (f.requestId == g_sideId) {
+        HandleWorldFrame(f);
+        return;
+    }
     if (f.requestId != g_requestId) {
         Log("IPC diagnostic: stale frame request=%u active=%u; solution=discard stale response and wait for the active request",
             f.requestId, g_requestId);
@@ -2152,7 +2969,8 @@ void HandleFrame(const IpcFrame& f) {
             HudMessage("Nobody is listening.", 2.0f);
             return;
         }
-        const bool joining = g_gather.anchor != 0 || g_radiantRounds > 0;
+        // Scenes keep running alongside the open mic, so the player may be cutting into one.
+        const bool joining = g_gather.active || g_radiantRounds > 0 || g_sideId != 0 || g_sceneGroup.size() >= 2;
         if (joining) g_radiantRounds = 0;
         SendDialogue(target, joining ? "The player just spoke during your conversation: " + said : said);
         return;
@@ -2166,6 +2984,62 @@ void HandleFrame(const IpcFrame& f) {
         if (!f.last) return;
         g_pending = Pending::None;
         const std::string pName = PlayerName();
+        // Only the explicitly negotiated local mode retains the legacy two-line protocol.
+        // Invalid cloud responses never enter this branch.
+        if (g_autoTalkRequest == f.requestId && v["auto_talk_legacy_local"].type == JsonValue::Type::Bool &&
+            v["auto_talk_legacy_local"].Truthy()) {
+            g_autoTalkActors.clear();
+            g_autoTalkRequest = 0;
+        }
+        // An advertised cloud batch must never be downgraded to the legacy two-line response.
+        if (g_autoTalkRequest == f.requestId && g_autoTalkActors.size() >= 2 && g_autoTalkActors.size() <= 5) {
+            const JsonValue& rows = v["auto_talk_lines"];
+            std::vector<LineSpec> accepted;
+            const size_t roundSize = g_autoTalkActors.size() + 1;
+            const size_t expectedTurns = 2 * roundSize;
+            std::set<std::string> uniqueKeys;
+            bool valid = rows.type == JsonValue::Type::Array && rows.Size() == expectedTurns;
+            if (valid) {
+                for (size_t i = 0; i < rows.Size(); ++i) {
+                    const JsonValue& row = rows[i];
+                    const bool playerTurn = i % roundSize == 0;
+                    const std::uint32_t ref = playerTurn ? 0 : g_autoTalkActors[(i % roundSize) - 1];
+                    const std::string expected = playerTurn ? "player" : Lower(FormIdHex(ref));
+                    if (row["is_player"].type != JsonValue::Type::Bool ||
+                        row["is_player"].Truthy() != playerTurn || Lower(row["speaker_id"].Str()) != expected ||
+                        row["text"].Str().empty() || row["line_key"].Str().empty() || !uniqueKeys.insert(row["line_key"].Str()).second) { valid = false; break; }
+                    LineSpec line;
+                    line.speaker = pName;
+                    line.text = row["text"].Str();
+                    line.audioFile = row["audio_file"].Str();
+                    line.seconds = row["audio_duration"].Num();
+                    line.toPlayer = !playerTurn;
+                    line.lineKey = row["line_key"].Str();
+                    line.sceneRequest = f.requestId;
+                    line.autoTalk = true;
+                    if (!playerTurn) {
+                        ActorInfo who;
+                        if (!FindActor(ref, who) || !who.ref || who.dead || who.creature || Sleeping(who.ref) ||
+                            who.distance > 1500.0f || PlayerHears(who.ref, 1500.0f) != Hearing::Heard ||
+                            Lower(row["speaker"].Str()) != Lower(who.name)) { valid = false; break; }
+                        line.speaker = DisplayActorName(who);
+                        line.speakerRefId = who.refId;
+                        line.voiceTypeId = who.voiceTypeId;
+                    }
+                    accepted.push_back(line);
+                }
+            }
+            if (!valid || accepted.size() != expectedTurns) {
+                DropFrameLines(f.json);
+                Log("Auto Talk batch rejected: expected %zu exact live cast lines for request=%u", expectedTurns, f.requestId);
+                HudMessage("Sentient Auto Talk could not validate the conversation.", 3.0f);
+                g_autoTalkActors.clear(); g_autoTalkRequest = 0;
+                return;
+            }
+            // All rows and live refs passed before any line is queued.
+            for (const LineSpec& line : accepted) QueueLine(line);
+            return;
+        }
         const bool selfLine = v["display_name"].Str() == pName;
         std::string playerText = v["player_text"].Str();
         if (playerText.empty() && selfLine) playerText = v["reply"].Str();
@@ -2188,6 +3062,7 @@ void HandleFrame(const IpcFrame& f) {
                     Stage(g_targetRef, false);
                     Stage(who.refId, true);
                 }
+                if (g_targetRef != who.refId || !(who.refId)) { g_tradeRef = 0; g_requested.clear(); g_offered.clear(); }
                 g_targetRef = who.refId;
                 g_targetName = DisplayActorName(who);
                 g_targetVoice = who.voiceTypeId;
@@ -2207,19 +3082,21 @@ void HandleFrame(const IpcFrame& f) {
         return;
     }
     bool conversation = (kind == Pending::Dialogue);
-    const bool groupScene = (kind == Pending::Listen || kind == Pending::Radiant) && !v["bark"].Truthy();
     std::string speaker = v["display_name"].Str(conversation ? g_targetName : "");
     std::vector<ActorInfo> pool = SpeakerPool(kind);
     if (kind == Pending::Listen && f.last) ApplyListenDirectorResult(v, pool);
+    if (IsGroupScene(kind) && v["bark"].Truthy() && g_sceneGroup.size() >= 2)
+        Log("AI proposed a solo bark for forced scene req=%u; coercing it to group dialogue", f.requestId);
+    const std::uint32_t sceneRequest = IsGroupScene(kind) ? f.requestId : 0;
     if (!v["sentence"].IsNull()) {
-        AdoptSceneSpeaker(kind, QueueSentence(v["sentence"], speaker, pool, conversation, IsSceneKind(kind), groupScene));
+        AdoptSceneSpeaker(kind, QueueSentence(v["sentence"], speaker, pool, conversation, IsSceneKind(kind), sceneRequest));
         g_streamedSentences = true;
     }
     if (!f.last) return;
     if (!g_streamedSentences) {
         const JsonValue& lineList = v["sentences"].Size() > 0 ? v["sentences"] : v["lines"];
         for (const JsonValue& s : lineList.items)
-            AdoptSceneSpeaker(kind, QueueSentence(s, speaker, pool, conversation, IsSceneKind(kind), groupScene));
+            AdoptSceneSpeaker(kind, QueueSentence(s, speaker, pool, conversation, IsSceneKind(kind), sceneRequest));
         if (lineList.Size() == 0 && !v["reply"].Str().empty()) {
             JsonValue one;
             one.type = JsonValue::Type::Object;
@@ -2229,7 +3106,7 @@ void HandleFrame(const IpcFrame& f) {
             one.fields["audio_file"] = v["audio_file"];
             one.fields["audio_duration"] = v["audio_duration"];
             one.fields["line_key"] = v["line_key"];
-            QueueSentence(one, speaker, pool, conversation, IsSceneKind(kind));
+            QueueSentence(one, speaker, pool, conversation, IsSceneKind(kind), sceneRequest);
         }
     }
     g_pending = Pending::None;
@@ -2238,6 +3115,15 @@ void HandleFrame(const IpcFrame& f) {
         g_requested.clear();
         ReadItems(v["offered_items"], g_offered);
         ReadItems(v["requested_items"], g_requested);
+        g_tradeRef = 0;
+        ActorInfo tradeActor;
+        if ((!g_offered.empty() || !g_requested.empty()) && CurrentTarget(tradeActor) && tradeActor.ref)
+            g_tradeRef = tradeActor.refId;
+        if (!g_tradeRef) {
+            g_offered.clear();
+            g_requested.clear();
+        }
+
         if (!g_offered.empty() || !g_requested.empty())
             HudMessage(std::string(g_requested.empty() ? "Offered: " : "Requested: ") + ItemNames(g_requested.empty() ? g_offered : g_requested) +
                            "  [Y] accept  [N] decline", 6.0f);
@@ -2251,56 +3137,126 @@ void HandleFrame(const IpcFrame& f) {
     }
 }
 
+void PollPendingWebChat() {
+    if (!g_cfg.textInputEnabled) return;
+    std::uint64_t now = NowMs();
+    if (now - g_lastWebChatPollMs < 200) return;
+    g_lastWebChatPollMs = now;
+    if (g_pending == Pending::Dialogue || g_pending == Pending::PlayerSpeak || g_pending == Pending::Describe) return;
+    std::string path = GameRoot() + "Data\\NVSE\\Plugins\\Sentient\\pending_chat.json";
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::string raw;
+    {
+        std::ifstream in(path);
+        if (!in) return;
+        std::stringstream ss;
+        ss << in.rdbuf();
+        raw = ss.str();
+    }
+    DeleteFileA(path.c_str());
+    JsonValue v;
+    if (!ParseJson(raw, v)) return;
+    std::string text = v["text"].Str();
+    if (text.empty()) return;
+    if (g_pending != Pending::None) {
+        if (g_pending == Pending::Mic) IpcSend(BasePayload("cancel_microphone_listen") + "}");
+        CancelActive();
+        g_pending = Pending::None;
+        g_listenMode = false;
+        g_streamedSentences = false;
+        StopAllLines();
+    }
+    ActorInfo target;
+    bool hasTarget = CurrentTarget(target);
+    if (!hasTarget) {
+        TESObjectREFR* cross = CrosshairRef();
+        hasTarget = cross && IsLivingActor(cross) && Describe(cross, target) && !target.dead &&
+                    target.distance <= 450.0f && CreatureMaySpeak(target) &&
+                    !(target.ref && Sleeping(target.ref));
+    }
+    if (!hasTarget) {
+        TESObjectREFR* nearest = NearestActor(650.0f);
+        hasTarget = nearest && Describe(nearest, target) && !target.dead && CreatureMaySpeak(target) &&
+                    !(target.ref && Sleeping(target.ref));
+    }
+    if (hasTarget) {
+        Log("Web chat queued text delivered to %s", target.name.c_str());
+        SendDialogue(target, text);
+    } else {
+        HudMessage("Nobody close enough to hear your message.", 2.0f);
+    }
+}
+
 bool TryAmbientBark(bool ignoreCooldown) {
+    // Prefer nearest speakable (NPC or creature). A ready human pair blocks; do not require "exactly one in cell".
+    if (NearbyPairBlocksBarks()) return false;
     TESObjectREFR* player = Player();
+    if (!player) return false;
     std::uint64_t now = NowMs();
     const ActorInfo* chosen = nullptr;
     bool sees = false;
-    std::vector<ActorInfo> nearby = NearbyActors(650.0f, 32);
+    std::vector<ActorInfo> nearby = NearbyActors(kBarkUnits, 32);
     for (const ActorInfo& a : nearby) {
-        if (a.dead || !CreatureMaySpeak(a) || (!ignoreCooldown && now < g_barkCooldown[a.refId])) continue;
-        bool seesPlayer = a.distance <= 450.0f && Detects(a.ref, player);  // cached detection, no raycast
+        if (a.dead || a.distance > kBarkUnits || !CreatureMaySpeak(a) ||
+            (!ignoreCooldown && now < g_barkCooldown[a.refId])) continue;
+        // SamePlace preferred; floating robots sometimes have a flaky parentCell — still allow when close.
+        if (!SamePlace(a.ref, player) && a.distance > kCircleUnits) continue;
+        bool seesPlayer = a.distance <= kCircleUnits && Detects(a.ref, player);  // cached detection, no raycast
         if (!chosen || (seesPlayer && !sees) || (seesPlayer == sees && a.distance < chosen->distance)) {
             chosen = &a;
             sees = seesPlayer;
         }
     }
-    if (!chosen) return false;
-    g_barkCooldown[chosen->refId] = now + 120000;
+    if (!chosen) {
+        Log("Ambient bark: no speakable candidate within %.0f (pairBlocks=%d)", kBarkUnits,
+            NearbyPairBlocksBarks() ? 1 : 0);
+        return false;
+    }
     g_barkRef = chosen->refId;
-    std::string mode = (sees && Rand(1, 100) <= 65) ? "pass_by" : "self";
-    Begin(Pending::Bark, BasePayload("ambient_bark") + ",\"npc\":" + JsonStr(chosen->name) + ",\"npc_id\":" + JsonStr(FormIdHex(chosen->baseId)) +
+    std::string mode = sees ? "pass_by" : "self";
+    const bool barkCombat = (chosen->ref && InCombat(chosen->ref)) || InCombat(player);
+    if (!DispatchWorld(Pending::Bark, BasePayload("ambient_bark") + ",\"npc\":" + JsonStr(chosen->name) + ",\"npc_id\":" + JsonStr(FormIdHex(chosen->baseId)) +
                              ",\"instance_id\":" + JsonStr(FormIdHex(chosen->refId)) +
                              ",\"entity_type\":" + JsonStr(chosen->creature ? "Creature" : "NPC") + ",\"bark_mode\":" + JsonStr(mode) +
                              ",\"distance_to_player\":" + std::to_string(static_cast<int>(chosen->distance)) +
                              ",\"los_to_player\":" + (Detects(chosen->ref, player) ? "true" : "false") +
                              ",\"detected_player\":" + (PrivacyDetected(*chosen, player) ? "true" : "false") +
                              ",\"privacy_tier\":" + JsonStr(PrivacyTier(*chosen, player)) +
+                             ",\"in_combat\":" + (barkCombat ? "true" : "false") +
                              ",\"target_data\":" + TargetDataJson(*chosen) + ",\"player_data\":" + PlayerDataJson() +
-                             ",\"nearby_entities\":" + NearbyJson(1500.0f) + "}");
+                             ",\"nearby_entities\":" + NearbyJson(1500.0f) + "}"))
+        return false;
+    // Stamp cooldown only after a successful dispatch so a failed send does not burn the bark window.
+    g_barkCooldown[chosen->refId] = now + kBarkCooldownMs;
     return true;
 }
 
 // The MWSE client's 0.5 s radiant timer: overheard-scene continuation, ambient barks and radiant conversations.
+// Open mic uses the main IPC slot; ambient/radiant/bark ride the parallel side channel (FO3 parity).
 void SceneTick() {
     std::uint64_t now = NowMs();
     if (g_heldReleaseAt && now >= g_heldReleaseAt) ReleaseHeldActors();
-    if (g_radiantRounds >= kMaxRadiantRounds && g_pending != Pending::Radiant && !LinesPlaying()) {
+    if (g_radiantRounds >= kMaxRadiantRounds && g_pending != Pending::Radiant && !g_sideId && !LinesPlaying()) {
         g_radiantRounds = 0;
         g_nextRadiantAt = (std::max)(g_nextRadiantAt, now + Secs(22, 35));
         return;
     }
-    if (g_gather.anchor && (g_targetRef || g_micMode || WeaponOut(Player()) || now < g_worldQuietUntil)) {
-        Log("Gather: player busy; scene dropped");
-        GatherReset(true);
-    }
-    if (g_targetRef || g_pending != Pending::None || g_micMode) return;
-    if (WeaponOut(Player())) return;
-    if (g_gather.anchor) {
-        GatherTick(now);
+    const bool worldBlockedByPlayer = (g_targetRef && !g_micMode) || now < g_worldQuietUntil;
+    if (g_gather.active) {
+        if (IsPlayerTurn(g_pending)) return;
+        FreeCombatLocomotion();  // mid-gather hostilities: drop WalkTo / holds, keep speech free
+        if (!g_gather.active) return;
+        // Never silence combatants: weapon-drawn must not block in-place combat gather.
+        if (worldBlockedByPlayer) {
+            Log("Gather: player busy; scene dropped");
+            ReleaseGather();
+            return;
+        }
+        TickGather(now);
         return;
     }
-    if (g_radiantRounds > 0 && !g_targetRef && !g_micMode && !LinesPlaying() && g_pending == Pending::None) {
+    const bool playerReply = IsPlayerTurn(g_pending);
+    if (g_radiantRounds > 0 && !playerReply && !LinesPlaying() && !g_sideId) {
         if (g_sceneGroup.size() < 2) {
             g_radiantRounds = 0;
         } else {
@@ -2311,66 +3267,88 @@ void SceneTick() {
             }
             if (still.size() >= 2) {
                 SendScene(Pending::Radiant, "radiant_conversation", true);
-                ++g_radiantRounds;
+                if (g_sceneGroup.size() >= 2 && (g_sideId || g_pending == Pending::Radiant)) ++g_radiantRounds;
             } else {
                 g_radiantRounds = 0;
             }
         }
         return;
     }
+    if (playerReply) return;
+    // FO3 parity: preempt an in-flight solo bark when a human pair is already Together.
+    // Combat: never cancel a bark already asked for — fighters stand near each other constantly, and once the
+    // text is logged the voice must attempt play (Ken bark 18:03:28 was dropped before Begin for this race).
+    if (g_listenMode && g_pending == Pending::Bark && !g_sideId && !LinesPlaying() && !AnyNearbyCombat()) {
+        auto readyForPair = CollectCandidateGroups(kOverhearUnits);
+        readyForPair.erase(std::remove_if(readyForPair.begin(), readyForPair.end(),
+                                          [](const std::vector<ActorInfo>& g) { return !MeetingGroupReady(g); }),
+                           readyForPair.end());
+        if (!readyForPair.empty()) {
+            Log("Listen: preempting in-flight bark for ready pair (%zu group(s))", readyForPair.size());
+            CancelActive();
+            g_pending = Pending::None;
+        }
+    }
+    if (g_pending != Pending::None && g_pending != Pending::Mic) return;
+    if (g_sideId) return;
+    if (worldBlockedByPlayer) return;
     if (g_listenMode) {
         if (LinesPlaying()) return;
         if (g_sceneRound > 0) {
             // A conversation just ended. Its people get on with their business for a while (RestCast) and the next
             // one starts in a few seconds with others; after a lone remark the next waits longer.
-            const std::uint64_t next = now + (g_sceneGroup.size() < 2 ? Secs(25, 40) : Secs(3, 6));
+            // Combat: longer breath so nearby pair scenes do not overlap/thrash.
+            const bool combat = AnyNearbyCombat();
+            const std::uint64_t next =
+                now + (g_sceneGroup.size() < 2 ? Secs(14, 22) : (combat ? Secs(6, 10) : Secs(2, 4)));
             g_sceneGroup.clear();
             g_sceneRound = 0;
             g_nextContinueAt = 0;
             if (g_nextRadiantAt < next) g_nextRadiantAt = next;
             return;
         }
+        // Prefer anyone sharing the room before a solo bark. Requiring MeetingGroupReady (170)
+        // here left people within 700 blocking barks and never reaching SendScene.
+        if (now >= g_nextRadiantAt) {
+            auto roomGroups = CollectCandidateGroups(kOverhearUnits);
+            if (!roomGroups.empty() || NearbyPairBlocksBarks()) {
+                g_nextContinueAt = 0;
+                SendScene(Pending::Listen, "listen_to_conversation", false);
+                return;
+            }
+        }
+        // Human circles when ready; otherwise solo bark (eyebots/creatures never join gather pairs).
+        const bool soloBark = !NearbyPairBlocksBarks() && HasSingleNearbyBarkCandidate();
+        if (soloBark) {
+            if (now >= g_nextBarkAt) {
+                g_nextBarkAt = now + kBarkRetryMs;
+                if (!TryAmbientBark(false))
+                    Log("Ambient bark: nearest speakable ready but dispatch failed (solo listen path)");
+            }
+            return;
+        }
         if (now < g_nextRadiantAt) return;
         g_nextContinueAt = 0;
+        // No ready human pair: try a solo bark before another listen gather.
+        if (now >= g_nextBarkAt) {
+            g_nextBarkAt = now + kBarkRetryMs;
+            if (TryAmbientBark(false)) return;
+            Log("Listen idle: no human pair and no bark candidate");
+        }
         SendScene(Pending::Listen, "listen_to_conversation", false);
         return;
     }
     if (LinesPlaying()) return;
     if (now < g_worldQuietUntil) return;  // the player is talking: no bark, no gathering, no new scene
     if (now >= g_nextBarkAt) {
-        g_nextBarkAt = now + Secs(16, 28);
+        g_nextBarkAt = now + kBarkRetryMs;
         if (TryAmbientBark(false)) return;
     }
-    if (now < g_nextRadiantAt) return;
-    g_nextRadiantAt = now + Secs(20, 32);
-    std::vector<ActorInfo> group = CollectGroup(1600.0f, 2);
-    if (group.size() < 2) {
-        // Nobody is standing together: invite a nearby NPC over instead (Oblivion parity).
-        if (TryGather(now)) g_nextBarkAt = (std::max)(g_nextBarkAt, now + Secs(30, 40));
-        return;
-    }
-    g_nextBarkAt = (std::max)(g_nextBarkAt, now + Secs(14, 22));
-    std::vector<ActorInfo> ready;
-    bool walk = false;
-    if (!group[0].ref || group[0].dead || Sleeping(group[0].ref)) return;
-    ready.push_back(group[0]);
-    for (size_t i = 1; i < group.size(); ++i) {
-        if (!group[i].ref || group[i].dead || Sleeping(group[i].ref)) continue;
-        float d = ActorDistance(group[0].ref, group[i].ref);
-        if (d <= kEarshotUnits) ready.push_back(group[i]);
-        else if (!UsingFurniture(group[i].ref) && !InCombat(group[0].ref) && !InCombat(group[i].ref) &&
-                 SameInteriorCell(group[0].ref, group[i].ref))
-            walk = true;
-    }
-    if (walk) {
-        if (TryGather(now)) g_nextBarkAt = (std::max)(g_nextBarkAt, now + Secs(30, 40));
-        return;
-    }
-    if (ready.size() < 2) return;
+    if (!g_listenWanted || now < g_nextRadiantAt) return;
+    g_nextRadiantAt = now + Secs(12, 20);
     g_sceneRound = 0;
     g_sceneGroup.clear();
-    g_radiantRounds = 1;
-    SendSceneGroup(Pending::Radiant, "radiant_conversation", ready);
+    SendScene(Pending::Radiant, "radiant_conversation", false);
 }
 
 void ConversationWatch() {
@@ -2380,11 +3358,14 @@ void ConversationWatch() {
 }
 
 void SyncEnvironment() {
-    IpcSend(BasePayload("sync_environment") + ",\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" + NearbyJson(1500.0f) + "}");
+    IpcSend(BasePayload("sync_environment") + ",\"player_data\":" + PlayerDataJson() + ",\"nearby_entities\":" + NearbyJson(1500.0f) +
+           ",\"cell_objects\":" + CellObjectsJson(1500.0f) + "}");
 }
 
 void OnCellChanged() {
-    GatherReset(true);
+    g_groupErrorUntil = 0;
+    ReleaseGather();
+    AbandonWorldTalk("the player left");
     // A bark or scene asked for before the door is about people the player has left (Fallout 3 Megaton
     // 2026-12-07: Jenny Stahl's bark, asked for outside, played in The Brass Lantern through the desktop).
     const bool worldTalkPending = IsSceneKind(g_pending);
@@ -2396,21 +3377,45 @@ void OnCellChanged() {
     g_listenMode = g_listenWanted;
     std::uint64_t now = NowMs();
     g_nextRadiantAt = now + Secs(2, 4);
-    g_nextBarkAt = now + Secs(6, 12);
+    g_nextBarkAt = now + kBarkFirstReadyMs;
 }
 
 }  // namespace
 
+bool AutoTalkCastStillPresent(std::uint32_t request) {
+    if (!request || request != g_autoTalkRequest || (g_autoTalkActors.size() < 2 || g_autoTalkActors.size() > 5) || !IsGameMode()) return false;
+    for (std::uint32_t ref : g_autoTalkActors) {
+        ActorInfo who;
+        if (!FindActor(ref, who) || !who.ref || who.dead || who.creature || Sleeping(who.ref) || who.distance > 1500.0f ||
+            PlayerHears(who.ref, 1500.0f) != Hearing::Heard) return false;
+    }
+    return true;
+}
+
 LineFate WorldLineFate(std::uint32_t speaker, std::uint32_t sceneRequest) {
+    // Dispatch already gated solo barks. At playback, dropping because a pair formed mid-write silences combat
+    // lines whose text already hit the feed (Ken Tanaka 18:03:28). Peaceful idle still yields to a ready pair.
+    if (!sceneRequest && NearbyPairBlocksBarks() && !AnyNearbyCombat()) {
+        Log("Solo bark dropped at playback: nearby NPCs are together");
+        return LineFate::Dropped;
+    }
     if (!speaker) return LineFate::Dropped;
+    if (sceneRequest && sceneRequest != g_circle.request) {
+        Log("World talk line dropped at playback: stale scene req=%u active=%u", sceneRequest, g_circle.request);
+        return LineFate::Dropped;
+    }
     Hearing why = Hearing::Heard;
-    return SceneLineFate(speaker, sceneRequest, why);
+    const LineFate fate = SceneLineFate(speaker, sceneRequest, why);
+    if (fate == LineFate::Dropped)
+        Log("World talk line dropped at playback: ref=%08X (%s)", speaker, HearingText(why));
+    return fate;
 }
 
 void BeginSpeakerGaze(std::uint32_t speaker, std::uint32_t sceneRequest, bool toPlayer) {
     if (!IsGameMode() || (!toPlayer && (!sceneRequest || sceneRequest != g_requestId))) return;
     ActorInfo actor;
-    if (!FindActor(speaker, actor) || actor.dead || actor.creature || Sleeping(actor.ref) || InCombat(actor.ref)) return;
+    if (!FindActor(speaker, actor) || actor.dead || Sleeping(actor.ref)) return;
+    if (UsingFurniture(actor.ref)) return;   // seated NPCs stay as they sit; only standing NPCs turn (user 2026-12-15)
 
     std::uint32_t target = 0;
     if (toPlayer) {
@@ -2419,10 +3424,10 @@ void BeginSpeakerGaze(std::uint32_t speaker, std::uint32_t sceneRequest, bool to
         const std::uint32_t previousSpeaker = LastSpeakerRefId();
         float nearest = 551.0f;
         for (const ActorInfo& member : g_sceneGroup) {
-            if (member.refId == speaker || member.creature) continue;
+            if (member.refId == speaker) continue;
             ActorInfo partner;
-            if (!FindActor(member.refId, partner) || partner.dead || Sleeping(partner.ref) ||
-                InCombat(partner.ref) || !CanHeadTrack(actor.ref, partner.ref)) continue;
+            if (!FindActor(member.refId, partner) || partner.dead || Sleeping(partner.ref) || UsingFurniture(partner.ref) ||
+                !CanHeadTrack(actor.ref, partner.ref)) continue;
             const float apart = ActorDistance(actor.ref, partner.ref);
             if (partner.refId != previousSpeaker && !(apart < nearest)) continue;
             target = partner.refId;
@@ -2458,7 +3463,7 @@ void EndSpeakerGaze(bool touchWorld) {
 void ControllerInit(ConsoleRunner runner) {
     g_console = runner;
     LoadConfig();
-    NpcVoiceInit(runner);
+    NpcVoiceInit(+[](const char* line) { return g_console && g_console(line, nullptr); });
     WorldEventSink sink;
     sink.record = [](const std::string& text) {
         IpcSend("{\"command\":\"record_event\",\"world_id\":" + JsonStr(g_worldId) + ",\"event\":" + JsonStr(text) + "}");
@@ -2478,7 +3483,7 @@ void ControllerInit(ConsoleRunner runner) {
     SetLineReporter(ReportLine);
     std::uint64_t now = NowMs();
     g_nextRadiantAt = now + 8000;
-    g_nextBarkAt = now + 11000;
+    g_nextBarkAt = now + kBarkFirstReadyMs;
 }
 
 // Loading gate. FOSE's load callback fires at the start of a load, before the world exists, and the main loop keeps
@@ -2515,7 +3520,12 @@ void SendLoadSnapshot() {
 }
 
 // "icon:<name>|<label>" for the corner indicator (see presentation.cpp for the icons).
-std::string Indicator(const char* icon, const std::string& label) { return std::string("icon:") + icon + "|" + label; }
+// While sneaking: icon only — any label fights the vanilla HIDDEN/DETECTED band.
+// presentation.cpp StatusIconLabel also blanks labels while sneaking (defense in depth).
+std::string Indicator(const char* icon, const std::string& label) {
+    if (Sneaking(Player())) return std::string("icon:") + icon + "|";
+    return std::string("icon:") + icon + "|" + label;
+}
 
 // Reads ai_health.json every 2 s. Changes are told once in the message corner; the persistent corner
 // indicator shows what is still wrong.
@@ -2590,15 +3600,20 @@ std::string ProgressIndicator() {
 
 // One indicator for every state of the AI, so the player never has to guess what it is doing.
 void RefreshHudStatus(bool menuMode) {
-    if (menuMode) {
-        SetHudStatus("");
+    // Do not wipe the indicator on a menu-mode flicker, and do not write the HUD during a load.
+    if (menuMode) return;
+    PollAiHealth();
+    if (NowMs() < g_groupErrorUntil && !IsPlayerTurn(g_pending) && !g_targetRef) {
+        SetHudStatus(Indicator("error", GroupErrorHudLabel(g_groupError)));
         return;
     }
-    PollAiHealth();
     if (!g_requested.empty() || !g_offered.empty()) {
         const bool req = !g_requested.empty();
-        SetHudStatus(Indicator("talk", std::string(req ? "Requested: " : "Offered: ") + ItemNames(req ? g_requested : g_offered) +
-                                           (req ? "  [Y] give  [N] refuse" : "  [Y] accept  [N] decline")));
+        const std::string offer = std::string(req ? "[Request] " : "[Offer] ") +
+                                  ItemNames(req ? g_requested : g_offered) +
+                                  (req ? "  —  [Y] Give   [N] Refuse" : "  —  [Y] Accept   [N] Decline");
+        // Below-subtitle status when standing (presentation kHudStatusYOffset). While sneaking: icon only.
+        SetHudStatus(Sneaking(Player()) ? Indicator("talk", offer) : offer);
         return;
     }
     // Nothing works without the AI program: say so before anything else.
@@ -2630,7 +3645,7 @@ void RefreshHudStatus(bool menuMode) {
         } else if (g_targetRef) {
             SetHudStatus(Indicator("talk", who.empty() ? "Talking with " + g_targetName : who + " is speaking"));
         } else {
-            SetHudStatus(Indicator("listen", who.empty() ? std::string("Overhearing nearby talk") : "Overhearing " + who));
+            SetHudStatus(Indicator("listen", who.empty() ? std::string("Overhearing") : who));
         }
         return;
     }
@@ -2647,12 +3662,12 @@ void RefreshHudStatus(bool menuMode) {
         }
         return;
     }
-    if (IsSceneKind(g_pending)) {
-        SetHudStatus(step.empty() ? Indicator("listen", "Waiting for Sentient to start nearby dialogue...") : step);
+    if (IsSceneKind(g_pending) || g_sideId != 0) {
+        SetHudStatus(step.empty() ? Indicator("listen", "Listening") : step);
         return;
     }
-    if (g_gather.anchor) {
-        SetHudStatus(Indicator("listen", "Nearby NPCs are gathering to talk"));
+    if (g_gather.active) {
+        SetHudStatus(Indicator("listen", "Gathering"));
         return;
     }
     if (g_micMode && g_listenAfterReply) {
@@ -2664,7 +3679,7 @@ void RefreshHudStatus(bool menuMode) {
         return;
     }
     if (g_listenMode) {
-        SetHudStatus(Indicator("listen", "Listen-in on"));
+        SetHudStatus(Indicator("listen", "Listen-in"));
         return;
     }
     if (g_health.fresh && g_health.model == "starting") {
@@ -2683,6 +3698,16 @@ void RefreshHudStatus(bool menuMode) {
 }
 
 void ControllerFrame() {
+    {
+        // Vanilla greetings, idle chatter and random NPC talk stay muted only while Sentient is talking:
+        // a direct conversation, a listen-in or radiant scene, a line playing, or a reply on its way.
+        // An idle open mic that is only waiting for the player does not count.
+        static bool s_prepared = false;
+        if (g_worldReady && !s_prepared) { s_prepared = true; sentient_chatter::Prepare(&Log); }
+        const bool sentientTalking = g_targetRef != 0 || g_sceneGroup.size() >= 2 || LinesPlaying() ||
+                                     (g_pending != Pending::None && g_pending != Pending::Mic);
+        sentient_chatter::SetMuted(g_worldReady && sentientTalking, &Log);
+    }
     FlushLineReports();
     const bool micEdge = MicRisingEdge();
     SanitizePlayerTransform();
@@ -2699,7 +3724,7 @@ void ControllerFrame() {
         } else {
         g_worldReady = true;
         g_nextRadiantAt = now + 1500;
-        g_nextBarkAt = now + 11000;
+        g_nextBarkAt = now + kBarkFirstReadyMs;
         {
             auto nearby = NearbyActors(1500.0f, 32);
             Log("World ready: plugin active in %s, nearby %u playerPos=%.0f,%.0f,%.0f", CellName().c_str(),
@@ -2737,6 +3762,7 @@ void ControllerFrame() {
     while (IpcPoll(f)) HandleFrame(f);
     RefreshHudStatus(IsMenuMode() || !g_worldReady);
     PresentationTick();
+    if (!IsMenuMode() && g_worldReady) PollPendingWebChat();
     if (g_gazeSpeaker && now >= g_gazeCheckAt && IsGameMode()) {
         g_gazeCheckAt = now + 250;
         ActorInfo speaker;
@@ -2807,6 +3833,19 @@ std::vector<std::uint32_t> ControllerHeldActors() {
     return ids;
 }
 
+std::vector<std::uint32_t> ControllerWalkingActors() {
+    std::vector<std::uint32_t> ids(g_releaseTravel.begin(), g_releaseTravel.end());
+    for (const GatherWalker& walker : g_gather.walkers)
+        if (walker.issued) ids.push_back(walker.id);
+    return ids;
+}
+
+void ControllerReleaseTravelAfterLoad(const std::vector<std::uint32_t>& ids) {
+    g_releaseTravel.clear();
+    g_releaseTravel.insert(ids.begin(), ids.end());
+    g_nextReleaseCheck = 0;
+}
+
 void ControllerReleaseAfterLoad(const std::vector<std::uint32_t>& ids) {
     g_releaseAfterLoad = ids;
     g_nextReleaseCheck = 0;
@@ -2815,10 +3854,14 @@ void ControllerReleaseAfterLoad(const std::vector<std::uint32_t>& ids) {
 }
 
 void ControllerOnLoad(const std::string& savedCheckpointId) {
+    g_gatherCooldown.clear();
+    g_restUntil.clear();
+    g_circle = SceneCircle{};
+    g_groupErrorUntil = 0;
     // Called at the START of loading a save: reset our own state only; the snapshot waits for the loading gate.
     Log("Save loading: plugin paused until the world is ready");
+    AbandonWorldTalk("the player left");
     EndConversation(true, false);
-    g_gather = GatherState{};  // never run script lines while a save is loading
     g_heldActors.clear();
     g_heldReleaseAt = 0;
     g_turnTo.clear();
@@ -2831,7 +3874,14 @@ void ControllerOnLoad(const std::string& savedCheckpointId) {
 }
 
 void ControllerOnNewGame() {
+    g_releaseTravel.clear();
+    g_releaseAfterLoad.clear();
+    g_gatherCooldown.clear();
+    g_restUntil.clear();
+    g_circle = SceneCircle{};
+    g_groupErrorUntil = 0;
     Log("New game or save without plugin data: plugin paused until the world is ready");
+    AbandonWorldTalk("the player left");
     EndConversation(true, false);
     g_turnTo.clear();
     g_keptLook.clear();

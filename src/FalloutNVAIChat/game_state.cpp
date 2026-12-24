@@ -18,6 +18,12 @@
 
 namespace fnvai {
 
+TESForm* LookupForm(std::uint32_t id);
+
+namespace {
+void AppendLiveCombatJson(std::string& j, TESObjectREFR* ref, bool isTeammate, double disposition);
+}
+
 namespace {
 
 using DynamicCastFn = void* (*)(void*, UInt32, const void*, const void*, UInt32);
@@ -289,6 +295,51 @@ std::string ReadFactionsJson(TESObjectREFR* ref, bool isPlayer, bool female, std
     return out + "]";
 }
 
+TESForm* VoiceFromCreature(TESCreature* cre) {
+    for (int depth = 0; cre && depth < 8; ++depth) {
+        TESForm* vt = nullptr;
+        try {
+            vt = cre->baseData.voiceType;
+        } catch (...) {
+            vt = nullptr;
+        }
+        if (vt) return vt;
+        try {
+            cre = cre->creatureTemplate;
+        } catch (...) {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+std::uint32_t GuessCreatureVoiceTypeId(const std::string& name, const std::string& race) {
+    const std::string blob = ToLowerAscii(name + " " + race);
+    struct Hint {
+        const char* needle;
+        std::uint32_t formId;
+    };
+    static const Hint kHints[] = {
+        {"eyebot", 0x00040D41u},  // RobotEyebot
+        {"ed-e", 0x00040D41u},
+        {"ede", 0x00040D41u},
+        {"mister handy", 0x00019FDCu},
+        {"mr. handy", 0x00019FDCu},
+        {"mr handy", 0x00019FDCu},
+        {"mister gutsy", 0x00019FDDu},
+        {"mr. gutsy", 0x00019FDDu},
+        {"protectron", 0x00019FDAu},
+        {"sentry", 0x00019FDBu},
+        {"robobrain", 0x00019FDEu},
+        {"securitron", 0x0010512Eu},  // RobotVictor as a usable securitron route
+        {"liberty prime", 0x00078DFFu},
+    };
+    for (const Hint& h : kHints) {
+        if (blob.find(h.needle) != std::string::npos) return h.formId;
+    }
+    return 0;
+}
+
 void ReadNpcData(TESForm* base, ActorInfo& out) {
     try {
         if (base->typeID == kFormType_NPC) {
@@ -300,9 +351,10 @@ void ReadNpcData(TESForm* base, ActorInfo& out) {
             out.voiceTypeId = vt ? vt->refID : 0;
         } else if (base->typeID == kFormType_TESCreature) {
             auto* cre = static_cast<TESCreature*>(base);
-            BGSVoiceType* vt = cre->baseData.voiceType;
+            TESForm* vt = VoiceFromCreature(cre);
             out.voiceTypeId = vt ? vt->refID : 0;
             out.creature = true;
+            if (!out.voiceTypeId) out.voiceTypeId = GuessCreatureVoiceTypeId(out.name, out.race);
         }
     } catch (...) {
     }
@@ -367,19 +419,87 @@ std::string EquipmentJson(const std::vector<InvItem>& items) {
     return j + "]";
 }
 
+// Minimal WEAP layout for eWeaponType (NVSE GameForms.h:0xF4). Defined here so game_state.cpp stays self-contained.
+struct TESObjectWEAP : TESForm {
+    enum EWeaponType {
+        kWeapType_HandToHandMelee = 0,
+        kWeapType_OneHandMelee,
+        kWeapType_TwoHandMelee,
+        kWeapType_OneHandPistol,
+        kWeapType_OneHandPistolEnergy,
+        kWeapType_TwoHandRifle,
+        kWeapType_TwoHandAutomatic,
+        kWeapType_TwoHandRifleEnergy,
+        kWeapType_TwoHandHandle,
+        kWeapType_TwoHandLauncher,
+        kWeapType_OneHandGrenade,
+        kWeapType_OneHandMine,
+        kWeapType_OneHandLunchboxMine,
+        kWeapType_OneHandThrown,
+    };
+    char pad018[0xF4 - 0x18];
+    UInt8 eWeaponType;
+};
+static_assert(offsetof(TESObjectWEAP, eWeaponType) == 0xF4, "TESObjectWEAP.eWeaponType");
+
+// Explicit combat grounding fields from the worn weapon (name + eWeaponType label). Never invents.
+// Equipped weapons use BipedSlotName "weapon" (InvItem has no type field in FNV headers).
+std::string EquippedWeaponFieldsJson(const std::vector<InvItem>& items) {
+    for (const InvItem& it : items) {
+        if (!it.equipped || it.slot != "weapon" || it.name.empty()) continue;
+        std::string out = ",\"equipped_weapon\":" + JsonStr(it.name) + ",\"equipped_weapon_id\":" + JsonStr(it.id);
+        try {
+            TESForm* form = LookupForm(it.formId);
+            if (form && form->typeID == kFormType_Weapon) {
+                const auto* weap = static_cast<const TESObjectWEAP*>(form);
+                const int code = static_cast<int>(weap->eWeaponType);
+                const char* label = "unknown";
+                switch (code) {
+                    case TESObjectWEAP::kWeapType_HandToHandMelee: label = "unarmed_melee"; break;
+                    case TESObjectWEAP::kWeapType_OneHandMelee:
+                    case TESObjectWEAP::kWeapType_TwoHandMelee: label = "melee"; break;
+                    case TESObjectWEAP::kWeapType_OneHandPistol:
+                    case TESObjectWEAP::kWeapType_TwoHandRifle:
+                    case TESObjectWEAP::kWeapType_TwoHandAutomatic: label = "ballistic"; break;
+                    case TESObjectWEAP::kWeapType_OneHandPistolEnergy:
+                    case TESObjectWEAP::kWeapType_TwoHandRifleEnergy: label = "energy"; break;
+                    case TESObjectWEAP::kWeapType_TwoHandHandle: label = "heavy"; break;
+                    case TESObjectWEAP::kWeapType_TwoHandLauncher: label = "launcher"; break;
+                    case TESObjectWEAP::kWeapType_OneHandGrenade:
+                    case TESObjectWEAP::kWeapType_OneHandMine:
+                    case TESObjectWEAP::kWeapType_OneHandLunchboxMine: label = "explosive"; break;
+                    case TESObjectWEAP::kWeapType_OneHandThrown: label = "thrown"; break;
+                    default: break;
+                }
+                out += ",\"equipped_weapon_type\":" + JsonStr(label);
+                out += ",\"equipped_weapon_type_code\":" + std::to_string(code);
+            }
+        } catch (...) {
+        }
+        return out;
+    }
+    return "";
+}
+
 std::string ActorJson(const ActorInfo& a, bool withPosition) {
+    const bool teammate = a.ref && IsPlayerTeammate(a.ref);
     std::string j = "{\"id\":" + JsonStr(FormIdHex(a.baseId)) + ",\"refId\":" + JsonStr(FormIdHex(a.refId)) +
                     ",\"instance_id\":" + JsonStr(FormIdHex(a.refId)) + ",\"formId\":" + JsonStr("0x" + FormIdHex(a.baseId)) +
-                    ",\"name\":" + JsonStr(a.name) + ",\"entityType\":" + JsonStr(a.creature ? "creature" : "npc") +
+                    ",\"name\":" + JsonStr(a.name) +
+                    ",\"type\":" + JsonStr(a.dead ? (a.creature ? "Dead Creature" : "Dead NPC") : (a.creature ? "Creature" : "NPC")) +
+                    ",\"entityType\":" + JsonStr(a.creature ? "creature" : "npc") +
                     ",\"race\":" + JsonStr(a.race) + ",\"gender\":" + JsonStr(a.creature ? "" : (a.female ? "female" : "male")) +
                     ",\"class\":" + JsonStr(a.className) + ",\"faction\":" + JsonStr(a.primaryFaction) +
                     ",\"level\":" + std::to_string(a.level) + ",\"voice_type\":" + JsonStr(a.voiceTypeId ? FormIdHex(a.voiceTypeId) : "") +
                     ",\"stats\":{\"health\":{\"current\":" + Num(a.health) + "}}" +
-                    ",\"isDead\":" + (a.dead ? "true" : "false");
+                    ",\"isDead\":" + (a.dead ? "true" : "false") +
+                    ",\"is_dead\":" + (a.dead ? "true" : "false") +
+                    ",\"is_teammate\":" + (teammate ? "true" : "false");
     if (a.disposition >= 0) j += ",\"disposition\":" + Num(a.disposition);
     if (withPosition && a.ref) {
         j += ",\"position\":{\"x\":" + Num(a.ref->position.x) + ",\"y\":" + Num(a.ref->position.y) + ",\"z\":" + Num(a.ref->position.z) + "}";
         j += ",\"distance\":" + Num(a.distance) + ",\"proximity\":" + JsonStr(a.distance < 300 ? "close" : "vicinity");
+        AppendLiveCombatJson(j, a.ref, teammate, a.disposition);
     }
     return j + "}";
 }
@@ -587,6 +707,9 @@ bool Describe(TESObjectREFR* ref, ActorInfo& out) {
     try {
         out.ref = ref;
         out.refId = ref->refID;
+        out.x = ref->position.x;
+        out.y = ref->position.y;
+        out.z = ref->position.z;
         base = ref->baseForm;
         out.baseId = base ? base->refID : 0;
     } catch (...) {
@@ -739,6 +862,57 @@ std::vector<ActorInfo> NearbyActors(float radius, std::size_t limit) {
                 ncount, playerPosOk ? 1 : 0);
         }
     }
+    return out;
+}
+
+std::vector<ActorInfo> NearbyCorpses(float radius, std::size_t limit) {
+    std::vector<ActorInfo> out;
+    TESObjectREFR* player = Player();
+    if (!player) return out;
+    const bool playerPosOk =
+        std::isfinite(player->position.x) && std::isfinite(player->position.y) && std::isfinite(player->position.z);
+    auto isActorRef = [](TESObjectREFR* ref) -> bool {
+        if (!ref) return false;
+        if (ref->typeID == kFormType_ACHR || ref->typeID == kFormType_ACRE) return true;
+        if (ref->typeID != kFormType_TESObjectREFR) return false;
+        TESForm* base = ref->baseForm;
+        return base && (base->typeID == kFormType_NPC || base->typeID == kFormType_TESCreature);
+    };
+    auto consider = [&](TESObjectREFR* ref) {
+        if (!ref || ref == player) return;
+        try {
+            if (!isActorRef(ref)) return;
+            const float dist = DistanceTo(ref, player);
+            if (playerPosOk && (!std::isfinite(dist) || dist > radius)) return;
+            for (const ActorInfo& existing : out)
+                if (existing.ref == ref) return;
+            ActorInfo info;
+            if (Describe(ref, info) && info.dead) out.push_back(std::move(info));
+        } catch (...) {
+        }
+    };
+    try {
+        TESObjectREFR* const* objects = nullptr;
+        std::uint32_t begin = 0, end = 0;
+        for (int level = 0; level < 3; ++level) {
+            if (!ProcessActorSlice(level, objects, begin, end)) continue;
+            for (std::uint32_t i = begin; i < end; ++i) consider(objects[i]);
+        }
+        if (TList<TESObjectREFR>* high = HighActorList()) {
+            int n = 0;
+            for (auto* node = &high->m_listHead; node && n < 256; node = node->next, ++n)
+                consider(node->data);
+        }
+        const auto* mgr = reinterpret_cast<const std::uint8_t*>(addr::kProcessManager);
+        const auto count = *reinterpret_cast<const std::uint32_t*>(mgr + addr::kProcessOffNearestCount);
+        if (count > 0 && count <= 50) {
+            auto* nearest = reinterpret_cast<TESObjectREFR* const*>(mgr + addr::kProcessOffNearestActors);
+            for (std::uint32_t i = 0; i < count; ++i) consider(nearest[i]);
+        }
+    } catch (...) {
+    }
+    std::sort(out.begin(), out.end(), [](const ActorInfo& a, const ActorInfo& b) { return a.distance < b.distance; });
+    if (limit && out.size() > limit) out.resize(limit);
     return out;
 }
 
@@ -1005,8 +1179,16 @@ std::string PlayerDataJson() {
                 ",\"perks\":" + PerksJson(p) + ",\"reputations\":" + ReputationsJson(p) +
                 ",\"companions\":" + CompanionsJson() +
                 ",\"hardcore\":{\"enabled\":" + (Eval(kEvalIsHardcore, p, nullptr) != 0.0 ? "true" : "false") + "}";
+        if (InCombat(p)) json += ",\"in_combat\":true";
+        TESObjectREFR* combatTarget = CombatTargetOf(p);
+        if (combatTarget) {
+            ActorInfo info;
+            if (Describe(combatTarget, info) && !info.name.empty())
+                json += ",\"combat_target\":" + JsonStr(info.name) + ",\"combat_target_ref\":" + JsonStr(FormIdHex(info.refId));
+        }
     }
     return json + ",\"cell\":" + JsonStr(CellName()) + ",\"pose\":" + PlayerPoseJson() + ",\"factions\":" + factionsJson +
+           EquippedWeaponFieldsJson(items) +
            ",\"equipment\":" + EquipmentJson(items) + ",\"inventory\":" + InventoryJson(items, 48) + "}";
 }
 
@@ -1014,6 +1196,7 @@ std::string TargetDataJson(const ActorInfo& actor) {
     std::string primary;
     std::string factionsJson = actor.ref ? ReadFactionsJson(actor.ref, false, actor.female, primary) : "[]";
     std::vector<InvItem> items = actor.ref ? ActorItems(actor.ref) : std::vector<InvItem>{};
+    const bool teammate = actor.ref && IsPlayerTeammate(actor.ref);
     std::string j = "{\"id\":" + JsonStr(FormIdHex(actor.baseId)) + ",\"refId\":" + JsonStr(FormIdHex(actor.refId)) +
                     ",\"instance_id\":" + JsonStr(FormIdHex(actor.refId)) + ",\"formId\":" + JsonStr("0x" + FormIdHex(actor.baseId)) +
                     ",\"name\":" + JsonStr(actor.name) + ",\"entityType\":" + JsonStr(actor.creature ? "creature" : "npc") +
@@ -1023,8 +1206,10 @@ std::string TargetDataJson(const ActorInfo& actor) {
                     ",\"voice_type\":" + JsonStr(actor.voiceTypeId ? FormIdHex(actor.voiceTypeId) : "") +
                     ",\"stats\":{\"health\":{\"current\":" + Num(actor.health) + "}}" +
                     ",\"isDead\":" + (actor.dead ? "true" : "false") +
+                    ",\"is_teammate\":" + (teammate ? "true" : "false") +
                     ",\"equipment\":" + EquipmentJson(items) + ",\"inventory\":" + InventoryJson(items, 32);
     if (actor.disposition >= 0) j += ",\"disposition\":" + Num(actor.disposition);
+    AppendLiveCombatJson(j, actor.ref, teammate, actor.disposition);
     return j + "}";
 }
 
@@ -1149,13 +1334,62 @@ bool Detects(TESObjectREFR* who, TESObjectREFR* target) {
     }
 }
 bool InCombat(TESObjectREFR* ref) { return Eval(kEvalIsInCombat, ref, nullptr) != 0.0; }
+
+// JIP Actor::combatTarget at +0x128 (FalloutNV 1.4.0.525).
+TESObjectREFR* CombatTargetOf(TESObjectREFR* ref) {
+    if (!ref) return nullptr;
+    try {
+        auto* target = *reinterpret_cast<TESObjectREFR**>(reinterpret_cast<std::uintptr_t>(ref) + 0x128);
+        if (!target || IsBadReadPtr(target, 0x20)) return nullptr;
+        return target;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+namespace {
+void AppendLiveCombatJson(std::string& j, TESObjectREFR* ref, bool isTeammate, double disposition) {
+    if (!ref) return;
+    const bool inCombat = InCombat(ref);
+    if (inCombat) j += ",\"in_combat\":true";
+    TESObjectREFR* player = Player();
+    TESObjectREFR* target = CombatTargetOf(ref);
+    if (target) {
+        std::uint32_t targetRefId = 0;
+        try {
+            targetRefId = target->refID;
+        } catch (...) {
+            targetRefId = 0;
+        }
+        if (targetRefId) {
+            j += ",\"combat_target_ref\":" + JsonStr(FormIdHex(targetRefId));
+            if (player && target == player) {
+                j += ",\"combat_target\":" + JsonStr(PlayerName());
+                j += ",\"combat_target_is_player\":true";
+                j += ",\"hostile\":true";
+            } else {
+                ActorInfo info;
+                if (Describe(target, info) && !info.name.empty())
+                    j += ",\"combat_target\":" + JsonStr(info.name);
+                if (inCombat && !isTeammate && disposition >= 0.0 && disposition < 30.0) j += ",\"hostile\":true";
+            }
+        }
+    } else if (inCombat && !isTeammate && disposition >= 0.0 && disposition < 30.0) {
+        j += ",\"hostile\":true";
+    }
+}
+}  // namespace
+
 bool WeaponOut(TESObjectREFR* ref) { return Eval(kEvalIsWeaponOut, ref, nullptr) != 0.0; }
 bool Sneaking(TESObjectREFR* ref) { return Eval(kEvalIsSneaking, ref, nullptr) != 0.0; }
 bool Talking(TESObjectREFR* ref) { return ref && Eval(kEvalIsTalking, ref, nullptr) != 0.0; }
 
 bool Sleeping(TESObjectREFR* ref) { return ref && Eval(kEvalGetSleeping, ref, nullptr) > 0.0; }
+double SitState(TESObjectREFR* ref) {
+    return ref ? Eval(kEvalGetSitting, ref, nullptr) : 0.0;
+}
 bool UsingFurniture(TESObjectREFR* ref) {
-    return ref && (Eval(kEvalGetSitting, ref, nullptr) > 0.0 || Sleeping(ref));
+    return ref && (SitState(ref) != 0.0 || Sleeping(ref));
 }
 bool SameInteriorCell(TESObjectREFR* a, TESObjectREFR* b) {
     if (!a || !b) return false;
@@ -1357,6 +1591,7 @@ const char* HearingText(Hearing h) {
         case Hearing::Heard: return "heard";
         case Hearing::TooFar: return "too far";
         case Hearing::Blocked: return "behind a wall or floor";
+        case Hearing::SceneUnavailable: return "scene ended or changed";
         default: return "in another place";
     }
 }
@@ -1467,6 +1702,11 @@ std::string RefKind(TESObjectREFR* ref, std::string& displayName) {
         t == kFormType_Ammo || t == kFormType_AlchemyItem || t == kFormType_Key || t == kFormType_Ingredient)
         return "item";
     if (t == kFormType_Terminal) return "terminal";
+    if (t == kFormType_Activator) return "activator";
+    if (t == kFormType_Furniture) return "furniture";
+    if (t == kFormType_Projectile) return "projectile";
+    if (t == kFormType_Light) return "light";
+    if (t == kFormType_Static || t == kFormType_MoveableStatic) return "structure";
     return "";
 }
 
@@ -1515,23 +1755,204 @@ float* FindGlobalValue(const char* editorName, std::uint32_t* formId) {
 
 void CutVanillaDialogue(std::uint32_t refId) {
     if (!refId) return;
-    TESForm* form = LookupForm(refId);
-    if (!form) return;
+    TESForm* form = nullptr;
+    try {
+        form = LookupForm(refId);
+    } catch (...) {
+        return;
+    }
+    if (!form || IsBadReadPtr(form, sizeof(TESForm))) return;
+    if (IsBadReadPtr(form, sizeof(void*))) return;
     auto* table = *reinterpret_cast<std::uintptr_t**>(form);
     constexpr std::size_t kStopDialogueSlot = 0x288 / sizeof(std::uintptr_t);
-    if (!table) return;
+    if (!table || IsBadReadPtr(table + kStopDialogueSlot, sizeof(std::uintptr_t))) return;
     using StopFn = void(__thiscall*)(TESForm*);
+    auto stop = reinterpret_cast<StopFn>(table[kStopDialogueSlot]);
+    if (!stop || IsBadCodePtr(reinterpret_cast<FARPROC>(stop))) return;
     try {
-        reinterpret_cast<StopFn>(table[kStopDialogueSlot])(form);
+        stop(form);
         Log("Stopped vanilla dialogue ref=%08X", refId);
     } catch (...) {
         Log("StopDialogue faulted ref=%08X", refId);
     }
 }
 
+namespace {
+TESForm* ConversationTravelForm(std::uint32_t localId) {
+    std::uint32_t slotId = 0;
+    if (!FindGlobalValue("SentSlot", &slotId) || (slotId & 0x00FFFFFFu) != 0x800) return nullptr;
+    const std::uint32_t id = (slotId & 0xFF000000u) | localId;
+    return LookupForm(id);
+}
+}  // namespace
+
+TESObjectREFR* ConversationTravelMarker(std::uint32_t* markerId) {
+    TESForm* form = ConversationTravelForm(0x831);
+    if (!form || form->typeID != kFormType_TESObjectREFR) return nullptr;
+    if (markerId) *markerId = form->refID;
+    return static_cast<TESObjectREFR*>(form);
+}
+
+std::uint32_t ConversationTravelPackageId() {
+    return ConversationTravelPackageId(0);
+}
+
+std::uint32_t ConversationTravelPackageId(int walkerIndex) {
+    static std::uint32_t pool[4] = {};
+    static int count = -1;
+    if (count < 0) {
+        count = 0;
+        TESForm* src = ConversationTravelForm(0x832);
+        if (src) {
+            pool[count++] = src->refID;
+            using CreateFn = TESForm* (*)(UInt8);
+            using CopyFn = void (__thiscall*)(TESForm*, const TESForm*);
+            using AddFn = UInt32 (__thiscall*)(void*, TESForm*);
+            auto create = reinterpret_cast<CreateFn>(0x00465110);          // CreateFormInstance, NV 1.4.0.525
+            auto add = reinterpret_cast<AddFn>(0x004603B0);                // DataHandler::AddForm
+            void** handler = *reinterpret_cast<void***>(0x011C3F2C);
+            void** vtbl = *reinterpret_cast<void***>(src);
+            for (int i = 1; i < 4 && handler && vtbl; ++i) {
+                TESForm* clone = nullptr;
+                try {
+                    clone = create(src->typeID);
+                    if (!clone) break;
+                    reinterpret_cast<CopyFn>(vtbl[66])(clone, src);
+                    add(handler, clone);
+                } catch (...) {
+                    clone = nullptr;
+                }
+                if (!clone || !clone->refID || clone->refID == src->refID) break;
+                pool[count++] = clone->refID;
+            }
+        }
+    }
+    if (walkerIndex < 0 || walkerIndex >= count) return 0;
+    return pool[walkerIndex];
+}
+
+bool PlaceReferenceAt(TESObjectREFR* ref, TESObjectREFR* target) {
+    if (!ref || !target) return false;
+    try {
+        TESObjectCELL* cell = target->parentCell;
+        if (!cell) return false;
+        const float x = target->position.x;
+        const float y = target->position.y;
+        const float z = target->position.z;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+        ref->position.x = x;
+        ref->position.y = y;
+        ref->position.z = z;
+        using SetParentCellFn = void(__thiscall*)(TESObjectREFR*, TESObjectCELL*);
+        reinterpret_cast<SetParentCellFn>(0x00575BB0)(ref, cell);
+        return ref->parentCell == cell && ref->position.x == x && ref->position.y == y && ref->position.z == z;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ConversationTravelActive(TESObjectREFR* actor, std::uint32_t packageId) {
+    if (!actor || !packageId) return false;
+    TESForm* package = LookupForm(packageId);
+    constexpr std::uintptr_t kEvalGetIsCurrentPackage = 0x005A1C90;
+    return package && Eval(kEvalGetIsCurrentPackage, actor, package) > 0.5;
+}
+
+bool ConversationTravelActive(TESObjectREFR* actor) {
+    return ConversationTravelActive(actor, ConversationTravelPackageId(0));
+}
+
+bool ConversationSight(TESObjectREFR* a, TESObjectREFR* b) {
+    bool inLos = false, detected = false;
+    if (!SamePlace(a, b)) return false;
+    if (CachedDetection(a, b, inLos, detected) == Cached::Found && inLos) return true;
+    return CachedDetection(b, a, inLos, detected) == Cached::Found && inLos;
+}
+
 // Listen requests offer only people the player can hear (2026-12-07): a passing remark never goes to someone
 // across town or behind a wall, where the line would be dropped and nothing would play.
+namespace {
+constexpr std::size_t kCellObjectScanCap = 2048;
+constexpr std::size_t kCellObjectEmitCap = 24;
+
+std::string ObjectEntityJson(TESObjectREFR* ref, TESObjectREFR* player, float radius) {
+    if (!ref || !player || ref == player) return "";
+    UInt8 refType = 0;
+    try {
+        refType = ref->typeID;
+    } catch (...) {
+        return "";
+    }
+    if (refType == kFormType_ACHR || refType == kFormType_ACRE) return "";
+    std::string displayName;
+    const std::string kind = RefKind(ref, displayName);
+    if (kind.empty() || kind == "actor" || kind == "corpse") return "";
+    if (displayName.empty()) displayName = kind;
+    const float dist = DistanceTo(ref, player);
+    if (!std::isfinite(dist) || dist > radius) return "";
+    std::uint32_t baseId = 0;
+    try {
+        if (ref->baseForm) baseId = ref->baseForm->refID;
+    } catch (...) {
+    }
+    std::string j = "{\"id\":" + JsonStr(FormIdHex(baseId)) + ",\"refId\":" + JsonStr(FormIdHex(ref->refID)) +
+                    ",\"name\":" + JsonStr(displayName) + ",\"type\":" + JsonStr(kind) +
+                    ",\"kind\":" + JsonStr(kind) + ",\"entityType\":" + JsonStr(kind) +
+                    ",\"distance\":" + Num(dist);
+    try {
+        j += ",\"position\":{\"x\":" + Num(ref->position.x) + ",\"y\":" + Num(ref->position.y) +
+             ",\"z\":" + Num(ref->position.z) + "}";
+    } catch (...) {
+    }
+    return j + "}";
+}
+
+void AppendCellObjects(std::string& j, bool& first, float radius) {
+    TESObjectREFR* player = Player();
+    if (!player) return;
+    TESObjectCELL* cell = nullptr;
+    try {
+        cell = player->parentCell;
+    } catch (...) {
+        return;
+    }
+    if (!cell) return;
+    std::set<std::uint32_t> seen;
+    std::size_t scanned = 0;
+    std::size_t kept = 0;
+    try {
+        for (auto it = cell->objectList.Begin(); it && scanned < kCellObjectScanCap && kept < kCellObjectEmitCap; ++it, ++scanned) {
+            TESObjectREFR* ref = it.Get();
+            if (!ref) continue;
+            std::uint32_t rid = 0;
+            try {
+                rid = ref->refID;
+            } catch (...) {
+                continue;
+            }
+            if (!rid || !seen.insert(rid).second) continue;
+            const std::string obj = ObjectEntityJson(ref, player, radius);
+            if (obj.empty()) continue;
+            if (!first) j += ",";
+            first = false;
+            j += obj;
+            ++kept;
+        }
+    } catch (...) {
+    }
+}
+}  // namespace
+
+std::string CellObjectsJson(float radius) {
+    std::string j = "[";
+    bool first = true;
+    AppendCellObjects(j, first, radius);
+    return j + "]";
+}
+
 std::string HeardNearbyJson(float range) {
+    // Living people the player can hear, plus nearby corpses so listen/radiant/bark
+    // combat grounding can name fallen allies (NearbyActors skips the dead).
     std::string j = "[";
     bool first = true;
     for (const ActorInfo& a : NearbyActors(range, 24)) {
@@ -1540,6 +1961,11 @@ std::string HeardNearbyJson(float range) {
         first = false;
         j += ActorJson(a, true);
     }
+    for (const ActorInfo& c : NearbyCorpses(range, 8)) {
+        if (!first) j += ",";
+        first = false;
+        j += ActorJson(c, true);
+    }
     return j + "]";
 }
 
@@ -1547,10 +1973,17 @@ std::string NearbyJson(float radius) {
     std::string j = "[";
     bool first = true;
     for (const ActorInfo& a : NearbyActors(radius, 24)) {
+        if (a.dead) continue;  // corpses are appended separately (FO3 NearbyJson parity)
         if (!first) j += ",";
         first = false;
         j += ActorJson(a, true);
     }
+    for (const ActorInfo& c : NearbyCorpses(radius, 8)) {
+        if (!first) j += ",";
+        first = false;
+        j += ActorJson(c, true);
+    }
+    AppendCellObjects(j, first, radius);
     return j + "]";
 }
 

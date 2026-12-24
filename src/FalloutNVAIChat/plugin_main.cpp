@@ -23,6 +23,7 @@ NVSEMessagingInterface* g_msg = nullptr;
 bool g_scriptRunnerReady = false;
 constexpr UInt32 kRecordWorld = 'WRLD';
 constexpr UInt32 kOpcodeBase = 0x6F00;  // co-save id only (see NVSEPlugin_Load)
+constexpr UInt32 kRecordWalk = 'WALK';
 constexpr UInt32 kRecordHeld = 'HELD';  // NPCs a conversation held when the game was saved
 
 void OnFrame() {
@@ -82,28 +83,32 @@ void SaveCallback(void*) {
     const std::vector<std::uint32_t> held = ControllerHeldActors();
     if (g_serial && !held.empty())
         g_serial->WriteRecord(kRecordHeld, 1, held.data(), static_cast<UInt32>(held.size() * sizeof(std::uint32_t)));
+    const auto walking = ControllerWalkingActors();
+    if (g_serial && !walking.empty())
+        g_serial->WriteRecord(kRecordWalk, 1, walking.data(), static_cast<UInt32>(walking.size() * sizeof(std::uint32_t)));
 }
 
 void LoadCallback(void*) {
     std::string checkpoint;
-    std::vector<std::uint32_t> held;
+    std::vector<std::uint32_t> held, walking;
     UInt32 type = 0, version = 0, length = 0;
     while (g_serial && g_serial->GetNextRecordInfo(&type, &version, &length)) {
         if (type == kRecordWorld && length > 0 && length < 512) {
             std::string buf(length, '\0');
             g_serial->ReadRecordData(&buf[0], length);
             checkpoint = buf;
-        } else if (type == kRecordHeld && length > 0 && length <= 1024 && length % sizeof(std::uint32_t) == 0) {
+        } else if ((type == kRecordHeld || type == kRecordWalk) && length > 0 && length <= 1024 && length % sizeof(std::uint32_t) == 0) {
             std::vector<std::uint32_t> saved(length / sizeof(std::uint32_t));
             g_serial->ReadRecordData(saved.data(), length);
             for (std::uint32_t id : saved) {
                 UInt32 now = 0;
-                if (g_serial->ResolveRefID(id, &now) && now) held.push_back(now);
+                if (g_serial->ResolveRefID(id, &now) && now) (type == kRecordHeld ? held : walking).push_back(now);
             }
         }
     }
     ControllerOnLoad(checkpoint);
     ControllerReleaseAfterLoad(held);
+    ControllerReleaseTravelAfterLoad(walking);
 }
 
 void NewGameCallback(void*) { ControllerOnNewGame(); }

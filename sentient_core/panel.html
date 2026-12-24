@@ -455,7 +455,6 @@ function bar(label,value,kind) {
 function feedHtml(items) {
   return items && items.length ? items.slice().reverse().map(x=>'<div class="feed-item"><span class="badge">'+esc(x.scope||x.kind||'event')+'</span> '+esc(x.text||'')+(x.at?'<time>'+esc(x.at)+'</time>':'')+'</div>').join('') : empty('No chronicle entries yet.');
 }
-// Friendly names for AI save folders, e.g. world_Booska_2026_12_01_23_19_42_session_... -> "Booska · 1 Dec 2026 23:19 · play session".
 function prettyWorld(id) {
   const s = String(id || '');
   const m = s.match(/^world_(.+?)_(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})(?:_\d{2})?(_session.*)?$/);
@@ -476,6 +475,10 @@ function karmaMeta(karma) {
 }
 
 /* ---------- Overview ---------- */
+function snapshotLabel(c) {
+  const at = Date.parse(c.snapshot_at || '');
+  return Number.isFinite(at) ? 'Snapshot saved ' + new Date(at).toLocaleString() : 'Snapshot time unavailable';
+}
 async function loadOverview() {
   try {
     const [s,f]=await Promise.all([api('/api/status'),api('/api/feed'+qs())]);
@@ -518,7 +521,7 @@ async function loadCharacter() {
     const c=await getCharacter(), cls=typeof c.class==='object'?(c.class||{}).name:c.class;
     const inv=c.inventory||[], gear=c.equipment||[], stats=c.stats||{};
     $('character-title').textContent=c.name||'Character';
-    $('character-meta').textContent=[c.race,cls,c.level?'Level '+c.level:'',c.cell].filter(Boolean).join(' · ');
+    $('character-meta').textContent=[c.race,cls,c.level?'Level '+c.level:'',c.cell, snapshotLabel(c)].filter(Boolean).join(' · ');
     const special=(c.attributes||[]).map(a=>'<div class="sp"><img src="/asset/special/'+encodeURIComponent(String(a.name||'').toLowerCase())+'" alt=""><b>'+esc(a.current)+'</b><span>'+esc(a.name)+'</span><div class="bar"><i style="width:'+Math.max(0,Math.min(100,Number(a.current||0)*10))+'%"></i></div></div>').join('');
     const skills=(c.skills||[]).map(s=>{const slug=String(s.name||'').toLowerCase().replace(/[^a-z ]/g,'').trim().replace(/ +/g,'_');return '<div class="skill-row"><img src="'+UI('icons/stats/skills_'+slug)+'" alt=""><div class="nm">'+esc(s.name)+'</div><div class="bar"><i style="width:'+Math.min(100,Number(s.current||0))+'%"></i></div><b>'+esc(s.current)+'</b></div>';}).join('');
     const limbDefs=[['Head','head_condition','head'],['Torso','torso_condition','torso'],['Left arm','left_arm_condition','left_arm'],['Right arm','right_arm_condition','right_arm'],['Left leg','left_leg_condition','left_leg'],['Right leg','right_leg_condition','right_leg']];
@@ -563,10 +566,10 @@ function renderInventory() {
   const order=['Weapons','Apparel','Aid','Ammo','Misc','Notes','Books','Keys','Mods','Caravan cards','Caps'];
   const groups={}; inv.filter(i=>!q||String(i.name||i.id||'').toLowerCase().includes(q)).forEach(i=>{const k=order.includes(i.category)?i.category:'Misc';(groups[k]=groups[k]||[]).push(i);});
   const caps=capsOf(inv), eq=inv.filter(i=>i.equipped).length;
-  $('inventory-meta').textContent=inv.length+' items · '+(caps??0)+' caps · '+eq+' equipped';
+  $('inventory-meta').textContent=snapshotLabel(c)+' · '+inv.length+' reported stacks'+(inv.length>=48?' (possibly partial)':'')+' · '+(caps??'—')+' caps · '+eq+' equipped';
   const cards=order.filter(k=>groups[k]&&k!=='Caps').map(k=>{const items=groups[k].slice().sort((a,b)=>(b.equipped?1:0)-(a.equipped?1:0)||String(a.name||'').localeCompare(String(b.name||'')));
     return '<div class="card"><div class="shelf-head"><img src="'+UI(SHELF_ART[k]||SHELF_ART.Misc)+'" alt=""><h3>'+esc(k)+' <span class="count">'+items.length+'</span></h3></div>'+items.map(i=>'<div class="item'+(i.equipped?' eq':'')+'"><span>'+esc(i.name||i.id||'Unknown item')+'</span><span class="qty">'+(i.count>1?'× '+esc(i.count):'')+'</span></div>').join('')+'</div>';}).join('');
-  $('inventory-content').innerHTML='<div class="grid two"><div class="card grit"><h3>Caps</h3><div class="caps"><img src="'+UI('icons/pipboyimages/items/items_nuka_cola_cap')+'" alt=""><div><b>'+esc(caps??0)+'</b><div class="muted small mono">BOTTLE CAPS · '+inv.length+' ITEMS</div></div></div><div class="chips"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_tops')+'" alt="" title="The Tops"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_gomorrah')+'" alt="" title="Gomorrah"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_ultraluxe')+'" alt="" title="Ultra-Luxe"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_atomic')+'" alt="" title="Atomic Wrangler"><img src="'+UI('icons/pipboyimages/items/item_platinum_poker_chip')+'" alt="" title="Platinum Chip"></div></div>'+
+  $('inventory-content').innerHTML='<div class="grid two"><div class="card grit"><h3>Caps</h3><div class="caps"><img src="'+UI('icons/pipboyimages/items/items_nuka_cola_cap')+'" alt=""><div><b>'+esc(caps??'—')+'</b><div class="muted small mono">BOTTLE CAPS · '+inv.length+' REPORTED STACKS</div></div></div><div class="chips"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_tops')+'" alt="" title="The Tops"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_gomorrah')+'" alt="" title="Gomorrah"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_ultraluxe')+'" alt="" title="Ultra-Luxe"><img src="'+UI('icons/pipboyimages/items/item_pokerchip_atomic')+'" alt="" title="Atomic Wrangler"><img src="'+UI('icons/pipboyimages/items/item_platinum_poker_chip')+'" alt="" title="Platinum Chip"></div></div>'+
     '<div class="card"><h3>Equipped <span class="count">'+eq+'</span></h3>'+list(inv.filter(i=>i.equipped),i=>'<li><b>'+esc(i.name||i.id)+'</b> <span class="badge dim">'+esc(i.category||'')+'</span></li>')+'</div></div>'+
     '<div class="grid two">'+(cards||empty(inv.length?'Nothing matches.':'No inventory reported yet. Load a save with the game running.'))+'</div>';
   hideBroken($('tab-inventory'));
@@ -595,7 +598,7 @@ async function loadQuests() {
     const d=await api('/api/quests'+qs());
     const vanilla=(d.journal||[]).map(q=>'<article class="quest"><div class="quest-title">'+esc(q.name||q.title||q.id||'Journal quest')+'</div><p class="muted small" style="margin:4px 0">'+esc(q.description||q.stage_text||q.text||'Vanilla journal entry')+'</p><span class="badge dim">GAME JOURNAL · READ ONLY</span></article>').join('')||empty('No active vanilla quests in the current snapshot.');
     const organic=(d.organic||[]).map(q=>'<article class="quest"><div class="row"><span class="quest-title">'+esc(q.title||q.quest_id||'Untitled task')+'</span><span class="badge">'+esc(q.status||'offered')+'</span></div><p class="muted" style="margin:4px 0">'+esc(q.description||'')+'</p><div>'+esc((q.objectives||[]).join(' · '))+'</div><div class="muted small">'+esc([q.giver_entity_id||q.giver_npc_id,q.location,q.faction_id].filter(Boolean).join(' · '))+'</div><div class="actions">'+['active','completed','failed','abandoned'].filter(s=>s!==q.status).map(s=>'<button class="ghost" data-action="quest-status" data-qid="'+esc(q.quest_id)+'" data-status="'+s+'">'+s+'</button>').join('')+'</div></article>').join('')||empty('No Sentient-created quests yet. People give tasks in conversation when it fits.');
-    $('quests-content').innerHTML='<div class="grid two"><div class="card"><h3>Vanilla journal <span class="count">read only</span></h3>'+vanilla+'</div><div class="card grit"><h3>Sentient tasks</h3>'+organic+'</div></div>';
+    $('quests-content').innerHTML='<div class="grid two"><div class="card"><h3>Reported quest records <span class="count">read only</span></h3>'+vanilla+'</div><div class="card grit"><h3>Sentient tasks</h3>'+organic+'</div></div>';
   } catch(e) { showError('quests-content',e); }
 }
 
@@ -859,7 +862,8 @@ function mapFrame() {
     return;
   }
   if (!mini && MAPV.view === 'world') {
-    $m('map-floor-label').hidden = true;
+    if ($m('map-floor-label')) $m('map-floor-label').hidden = true;
+    if ($m('map-noroofs')) $m('map-noroofs').hidden = true;
     mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin);
   } else mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini);
   if (false && MAPCFG.magic && !mini && !inside) {
@@ -1129,7 +1133,8 @@ function mapEnsureGL(hudCanvas, W, H) {
       float ndl = clamp(nd, 0.0, 1.0);
       float shade = mix(0.62, 1.0, shadowLit());
       float groundMapped = 0.0;
-      if (vParam >= 0.0) {
+      bool groundSurface = abs(vParam + 1.0) > 0.0001 && abs(vParam + 1.25) > 0.0001;
+      if (groundSurface) {
         if (uGroundOn > 0.5) {
           vec2 uv = (vWorldXY - uGroundOrigin) / uGroundSpan;
           albedo = ${isGL2 ? 'texture' : 'texture2D'}(uGround, uv).rgb;
@@ -1674,7 +1679,7 @@ function mapNearestFloor(floors, z) {
   return i;
 }
 
-function mapFloorScale() { return 160 * MAPCFG.unitScale; }
+function mapFloorScale() { return 340 * MAPCFG.unitScale; }
 
 function mapFloorElevations(local, pinZ) {
   const us = MAPCFG.unitScale;
@@ -1704,8 +1709,17 @@ function mapFloorElevations(local, pinZ) {
     if (!buckets.size) {
       for (const door of local.doors || []) add(door.z || 0, 22000);
     }
+    const occupiedZ = [pinZ];
+    for (const door of local.doors || []) if (Number.isFinite(door.z)) occupiedZ.push(door.z);
+    for (const marker of local.markers || []) if (Number.isFinite(marker.z)) occupiedZ.push(marker.z);
+    for (const actor of (MAPV.data?.actors || [])) if (Number.isFinite(actor.z)) occupiedZ.push(actor.z);
+    for (const o of local.objects || []) {
+      if ((o[11] === 'prop' || o[11] === 'door') && Number.isFinite(o[2])) occupiedZ.push(o[2]);
+    }
+    const hasLifeNear = z => occupiedZ.some(oz => z >= oz - 120 * us && z <= oz + 85 * us);
     const walkable = [...surfaces.values()].filter(s => s.up >= s.area * .32 && s.up >= 45000 * us ** 2);
     const isCeiling = z => {
+      if (!hasLifeNear(z) && occupiedZ.length >= 3 && z > Math.max(...occupiedZ) + 95 * us) return true;
       if (!walkable.length) return false;
       const bin = Math.round(z / step);
       let area = 0, up = 0;
@@ -1743,15 +1757,25 @@ function mapFloorView(local, pinZ, mini = false) {
   const key = floors.map(Math.round).join(':') + '/' + current;
   if (selector && selector.dataset.floors !== key) {
     selector.dataset.floors = key;
-    selector.replaceChildren(new Option('Current floor', 'current'), new Option('All floors', 'all'),
-      ...floors.map((z, i) => new Option('Floor ' + (i + 1) + (i === current ? ' · You' : ''), String(i))));
+    selector.replaceChildren(
+      new Option('Current floor', 'current'),
+      new Option('All floors (no roofs)', 'all'),
+      new Option('All floors (with roofs)', 'all_roofs'),
+      ...floors.map((z, i) => new Option('Floor ' + (i + 1) + (i === current ? ' · You' : ''), String(i))),
+    );
     if (!Array.from(selector.options).some(option => option.value === MAPV.floor)) MAPV.floor = 'current';
     selector.value = MAPV.floor;
   }
-  const all = !mini && MAPV.floor === 'all';
+  const all = !mini && (MAPV.floor === 'all' || MAPV.floor === 'all_roofs');
+  const noRoofs = MAPV.floor === 'all_roofs' ? false : (MAPV.floor === 'all' ? true : mapNoRoofs());
+  const nrBtn = mini ? null : $m('map-noroofs');
+  if (nrBtn) {
+    nrBtn.classList.toggle('on', noRoofs);
+    nrBtn.setAttribute('aria-pressed', String(noRoofs));
+  }
   const picked = mini || MAPV.floor === 'current' || all ? current : Number(MAPV.floor);
   const selected = floors[picked] == null ? current : picked;
-  const view = { floors, current, selected, all, indices: all ? floors.map((_, i) => i) : [selected], gap: all ? mapFloorScale() : 0 };
+  const view = { floors, current, selected, all, noRoofs, indices: all ? floors.map((_, i) => i) : [selected], gap: all ? mapFloorScale() : 0 };
   view.bands = mapFloorBands(view);
   return view;
 }
@@ -2061,7 +2085,9 @@ function mapLocalSpriteFloor(view, z) {
 function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
   const local = MAPV.local, control = $m('map-floor-label'), HI = MAPCFG.hi;
   const inside = local && local.mode === 'interior';
-  if (!mini && control) control.hidden = !inside || !pin || !local.known || MAPV.localSpace !== mapPoseSpace(MAPV.pin.key);
+  const showFloorCtl = Boolean(inside && pin && local.known && MAPV.localSpace === mapPoseSpace(MAPV.pin.key));
+  if (!mini && control) control.hidden = !showFloorCtl;
+  if (!mini && $m('map-noroofs')) $m('map-noroofs').hidden = !showFloorCtl;
   if (!pin) return mapMessage(g, W, H, dpr, 'Waiting for your position from the game…');
   const space = mapPoseSpace(MAPV.pin.key);
   if (!local || MAPV.localSpace !== space) {
@@ -2190,6 +2216,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     }
   }
 
+  let hoveredActor = null;
   for (const a of MAPV.data.actors || []) {
     const z = mapLocalSpriteFloor(view, a.z || 0);
     if (z === null) continue;
@@ -2200,7 +2227,11 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     if (a.dead) mapLabel(g, '×', x - 5 * dpr, y + 5 * dpr, dpr, color, 16);
     else { g.fillStyle = color; g.beginPath(); g.arc(x, y, 4.2 * dpr, 0, Math.PI * 2); g.fill(); }
     const lx = x + 8 * dpr, ly = y - 4 * dpr;
-    if (!mini && !a.creature && a.name && claimLabel(lx, ly, a.name, 10.5)) {
+    const id = 'actor:' + a.id;
+    if (!mini && a.id && a.name) MAPV._hits.push({ x, y, r: 10 * dpr, m: { id, name: a.name } });
+    if (!mini && a.id && a.name && MAPV.hover?.m?.id === id) {
+      hoveredActor = { name: a.name, x: lx, y: ly, color };
+    } else if (!mini && !a.creature && a.name && claimLabel(lx, ly, a.name, 10.5)) {
       mapPillLabel(g, a.name, lx, ly, dpr, color, 10.5);
     }
   }
@@ -2218,6 +2249,7 @@ function mapDrawLocal(cv, ctx, g, W, H, dpr, pin, mini = false) {
     }
   }
 
+  if (hoveredActor) mapPillLabel(g, hoveredActor.name, hoveredActor.x, hoveredActor.y, dpr, hoveredActor.color, 10.5);
   if (pinArrow) mapArrow(g, pinArrow.x, pinArrow.y, pinArrow.angle, (mini || inside ? 0.85 : 1.1) * dpr, MAP_RGBA(HI, 1), inside);
   if (!mini) mapScale(g, W, H, dpr, 1 / k);
   if (!mini && MAPCFG.magic && ctx) mapDistrictKey(g, W, H, dpr, local._mainGPU?.districts);
@@ -2364,7 +2396,7 @@ function mapDrawWorld3D(cv, ctx, g, W, H, dpr, pin) {
   const { hdr } = terrain;
   const { z: zoom, c: center, wp, live, toR, fit } = mapWorldCamera(world, terrain, W, H, pin);
   const unit = hdr.cell / hdr.per_cell;
-  const relief = (MAPCFG.worldRelief || 2.3) / unit;
+  const relief = (MAPCFG.worldRelief || 1.0) / unit;
   const seaLevel = Number.isFinite(hdr.default_water) ? hdr.default_water : 0;
 
   if (ctx && (!terrain.gpu || terrain.gpu.ctx !== ctx)) {
@@ -3200,6 +3232,7 @@ function mapGLShadow(ctx, gpu) {
   for (const buf of [gpu.opaque, ...(gpu.tex || [])]) {
     if (!buf) continue;
     const albedo = buf.path && ctx._textures?.get(buf.path)?.tex;
+    if (!albedo && mapIsTreeBillboard(buf.path)) continue;
     gl.bindTexture(gl.TEXTURE_2D, albedo || null);
     gl.uniform1f(U.uAlbedoOn, albedo ? 1 : 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
@@ -3236,23 +3269,27 @@ function mapVertBounds(verts, b = null) {
 function mapInteriorBg() { return '#101113'; }
 
 /* Where a floor's doll's-house slice runs: just above a standing head, and below the next floor up. */
-function mapCutZ(floors, i, us) {
-  return Math.min(floors[i] + 165 * us, (floors[i + 1] ?? Infinity) - 24 * us);
+function mapCutZ(floors, i, us, noRoofs = true) {
+  if (!noRoofs && i + 1 >= floors.length) return Infinity;
+  return Math.min(floors[i] + (noRoofs ? 185 : 340) * us, (floors[i + 1] ?? Infinity) - 18 * us);
 }
 
 function mapFloorBands(view) {
-  const us = MAPCFG.unitScale, { floors, current, all, indices, gap } = view;
+  const us = MAPCFG.unitScale, { floors, current, all, indices, gap, noRoofs } = view;
   return indices.map(i => ({
-    level: floors[i], lift: i * gap, top: mapCutZ(floors, i, us),
-    bottom: Math.max(i > 0 ? mapCutZ(floors, i - 1, us) : -Infinity, floors[i] - (i > 0 ? 85 : 100) * us),
-    light: all && i !== current ? 0.84 : 1,
+    level: floors[i], lift: i * gap, top: mapCutZ(floors, i, us, noRoofs),
+    bottom: i > 0 ? mapCutZ(floors, i - 1, us, noRoofs) : -Infinity,
+    nextLevel: floors[i + 1] ?? Infinity,
+    noRoofs,
+    light: all && i !== current ? 0.88 : 1,
   }));
 }
 
 function mapLocalGPUKey(view) {
   const region = MAPV.localGen + '|' + MAPV.shapeGen;
   if (!view) return region + '|ext';
-  return region + '|' + view.gap + '|' + view.bands.map(b => [b.level, b.bottom, b.top, b.light].join(',')).join(';');
+  return region + '|' + (view.noRoofs ? 'nr1' : 'nr0') + '|' + view.gap + '|' +
+    view.bands.map(b => [b.level, b.bottom, b.top, b.light].join(',')).join(';');
 }
 
 /* A triangle kept between bot <= z <= top: the clipped polygon and, where it crossed the top, the slice segment. */
@@ -3317,19 +3354,16 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
   }
   const { pos, tri, part, uv } = mesh, cols = mesh.cols.map(grade);
   const modelBottom = z + source.m.bb[2] * scale, modelTop = z + source.m.bb[5] * scale;
-  const visibleBands = bands.filter(({ bottom, top, level }) => {
-    if (modelTop < bottom || modelBottom > top) return false;
-    // A ceiling or wall hanging from below can end just short of the next floor's surface.
-    const lowest = structure ? bottom : level - 36 * us;
-    return modelBottom >= lowest || modelTop >= level + (structure ? -4 : 8) * us;
-  });
+  const modelSpanZ = modelTop - modelBottom;
+  const visibleBands = bands.filter(({ bottom, top }) => modelTop >= bottom && modelBottom <= top);
   if (!visibleBands.length) return;
   const points = Array.from({ length: pos.length / 3 }, (_, j) => {
     const a = pos[j * 3], b = pos[j * 3 + 1];
     return [x + a * cs + b * sn, y - a * sn + b * cs, z + pos[j * 3 + 2] * scale, uv?.[j * 2] ?? 0, uv?.[j * 2 + 1] ?? 0];
   });
   const rim = [0.095, 0.095, 0.095];
-  for (const { lift, top, bottom, light } of visibleBands) {
+  for (const { level, lift, top, bottom, nextLevel, noRoofs, light } of visibleBands) {
+    const roofCutZ = level + 118 * us;
     const palette = cols.map(c => shade(c, light)), defaultColor = shade(fallback, light);
     const ink = shade(rim, light);
     const raised = p => lift ? [p[0], p[1], p[2] + lift] : p;
@@ -3342,6 +3376,16 @@ function mapInteriorObject(target, lines, source, object, bands, cs, sn, structu
       const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz);
       if (len < 1e-6) continue;
+      const nzUnit = nz / len;
+      if (noRoofs && structure) {
+        const zMid = (p0[2] + p1[2] + p2[2]) / 3;
+        const nearNextWalkable = Number.isFinite(nextLevel) && Math.abs(zMid - nextLevel) <= 36 * us && nzUnit > 0.45;
+        if (!nearNextWalkable) {
+          if (nzUnit < -0.45 && zMid > level + 72 * us) continue;
+          if (Math.abs(nzUnit) > 0.65 && zMid > roofCutZ && (zMax - zMin) < 42 * us) continue;
+          if (Math.abs(nzUnit) > 0.65 && modelSpanZ < 48 * us && modelBottom > roofCutZ) continue;
+        }
+      }
       const material = part[t], col = palette[material] || defaultColor;
       const norm = (nz < 0 ? -1 : 1) / len;
       const path = uv && mesh.tp[material];
@@ -3495,16 +3539,18 @@ function mapNormalTex(ctx, path, normalPath) {
 
 function mapDrawAlbedo(ctx, gpu, cam, opts) {
   if (!gpu?.tex) return;
-  for (const d of gpu.tex) mapGLBindMesh(ctx, d, cam, Object.assign({}, opts, {
-    albedo: mapAlbedoTex(ctx, d.path),
-    normal: mapNormalTex(ctx, d.path, d.normalPath),
-    groundDetail: null,
-  }));
+  for (const d of gpu.tex) {
+    const billboard = mapIsTreeBillboard(d.path), albedo = mapAlbedoTex(ctx, d.path);
+    if (billboard && !albedo) continue;
+    mapGLBindMesh(ctx, d, cam, Object.assign({}, opts, {
+      albedo, normal: billboard ? null : mapNormalTex(ctx, d.path, d.normalPath), groundDetail: null,
+    }));
+  }
 }
 
 function mapGroundDetail(ctx, local, detail) {
   const n = local.ground_detail_n;
-  if (n !== 512 || !local.lands?.length || !local.cell) return null;
+  if (!Number.isFinite(n) || n < 128 || !local.lands?.length || !local.cell) return null;
   const [cx, cy] = local.cell, gl = ctx.gl;
   let queue = local._groundDetailQueue;
   if (!queue) {
@@ -3512,21 +3558,30 @@ function mapGroundDetail(ctx, local, detail) {
       .filter(({ gx, gy }) => Math.abs(gx - cx) <= 1 && Math.abs(gy - cy) <= 1)
       .map(({ gx, gy }) => ({ gx, gy, distance: (gx - cx) ** 2 + (gy - cy) ** 2 }));
     tiles.sort((a, b) => a.distance - b.distance);
-    queue = local._groundDetailQueue = { tiles, next: 0 };
+    queue = local._groundDetailQueue = { tiles };
   }
   MAPV._groundLoads ||= 0;
-  while (queue.next < queue.tiles.length && MAPV._groundLoads < 2) {
-    const tile = queue.tiles[queue.next++];
+  const now = performance.now();
+  for (const tile of queue.tiles) {
+    if (MAPV._groundLoads >= 2) break;
+    if (tile.rgba || tile.loading || (tile.nextTry && tile.nextTry > now)) continue;
+    tile.loading = true;
     const params = new URLSearchParams({ w: local.world || '', x: tile.gx, y: tile.gy });
     MAPV._groundLoads++;
     mapGet(MAP_API + '/ground?' + params, true).then(buffer => {
-      if (MAPV.local !== local || buffer.byteLength !== n * n * 3) return;
+      if (MAPV.local !== local || buffer.byteLength !== n * n * 3) throw new Error('ground tile unavailable');
       const rgb = new Uint8Array(buffer), rgba = new Uint8Array(n * n * 4);
       for (let src = 0, dst = 0; src < rgb.length; src += 3, dst += 4) {
         rgba[dst] = rgb[src]; rgba[dst + 1] = rgb[src + 1]; rgba[dst + 2] = rgb[src + 2]; rgba[dst + 3] = 255;
       }
       tile.rgba = rgba;
-    }).catch(() => {}).finally(() => { MAPV._groundLoads--; mapKick(); });
+    }).catch(() => {
+      tile.nextTry = performance.now() + 1500;
+    }).finally(() => {
+      tile.loading = false;
+      MAPV._groundLoads--;
+      mapKick();
+    });
   }
   const arrived = queue.tiles.filter(tile => tile.rgba && !detail?.uploaded.has(tile));
   if (!arrived.length) return detail;
@@ -3547,6 +3602,18 @@ function mapGroundDetail(ctx, local, detail) {
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
   return detail;
+}
+
+function mapIsTreeBillboard(path) {
+  return typeof path === 'string' && path.toLowerCase().startsWith('textures\\trees\\billboards\\');
+}
+
+function mapNoRoofs() {
+  if (MAPV.noRoofs === undefined) {
+    try { MAPV.noRoofs = localStorage.getItem('sentient_map_noroofs') !== '0'; }
+    catch (e) { MAPV.noRoofs = true; }
+  }
+  return Boolean(MAPV.noRoofs);
 }
 
 function mapCompass(g, W, dpr, north = Math.atan2(Math.sin(MAPV.azimuth), Math.cos(MAPV.azimuth) * Math.sin(MAPV.tilt))) {
@@ -3586,7 +3653,10 @@ function mapOrbit(azimuth, tilt) {
 function mapSetView(view) {
   MAPV.view = view;
   MAPV.hover = null; MAPV._hits = [];
-  if (view === 'world') $m('map-floor-label').hidden = true;
+  if (view === 'world') {
+    if ($m('map-floor-label')) $m('map-floor-label').hidden = true;
+    if ($m('map-noroofs')) $m('map-noroofs').hidden = true;
+  }
   mapPanels(); mapKick();
 }
 
@@ -3644,7 +3714,41 @@ function mapWire() {
   $m('map-orbit-right').onclick = () => mapOrbit(MAPV.azimuth + Math.PI / 8, MAPV.tilt);
   $m('map-follow').onclick = () => { MAPV.follow = !MAPV.follow; mapPanels(); mapKick(); };
   $m('map-all').onclick = () => { MAPV.showAll = !MAPV.showAll; mapPanels(); mapKick(); };
-  $m('map-floor').onchange = e => { MAPV.floor = e.target.value; mapKick(); };
+  $m('map-floor').onchange = e => {
+    MAPV.floor = e.target.value;
+    if (MAPV.floor === 'all') MAPV.noRoofs = true;
+    else if (MAPV.floor === 'all_roofs') MAPV.noRoofs = false;
+    mapKick();
+  };
+  const floorLabel = $m('map-floor-label') || $m('map-floor')?.parentElement;
+  if (floorLabel && !$m('map-noroofs')) {
+    const sampleBtn = $m('map-follow') || $m('map-all');
+    const nrBtn = document.createElement('button');
+    nrBtn.id = 'map-noroofs';
+    nrBtn.type = 'button';
+    if (sampleBtn?.className) nrBtn.className = sampleBtn.className.replace(/\bon\b/g, '').trim();
+    nrBtn.textContent = 'NO ROOFS';
+    nrBtn.title = 'Hide interior roofs and ceilings so all floors stay unobscured';
+    nrBtn.hidden = Boolean(floorLabel.hidden);
+    nrBtn.classList.toggle('on', mapNoRoofs());
+    nrBtn.setAttribute('aria-pressed', String(mapNoRoofs()));
+    nrBtn.onclick = () => {
+      MAPV.noRoofs = !mapNoRoofs();
+      try { localStorage.setItem('sentient_map_noroofs', MAPV.noRoofs ? '1' : '0'); } catch (e) {}
+      if (MAPV.floor === 'all_roofs' && MAPV.noRoofs) {
+        MAPV.floor = 'all';
+        if ($m('map-floor')) $m('map-floor').value = 'all';
+      } else if (MAPV.floor === 'all' && !MAPV.noRoofs) {
+        MAPV.floor = 'all_roofs';
+        if ($m('map-floor')) $m('map-floor').value = 'all_roofs';
+      }
+      nrBtn.classList.toggle('on', MAPV.noRoofs);
+      nrBtn.setAttribute('aria-pressed', String(MAPV.noRoofs));
+      mapPanels();
+      mapKick();
+    };
+    floorLabel.insertAdjacentElement('afterend', nrBtn);
+  }
   $m('map-places').addEventListener('click', ev => {
     const li = ev.target.closest('li[data-mx]'), w = MAPV.data && MAPV.data.world, t = w && MAPV.terrain[w.world];
     if (!li || !t) return;
@@ -3673,7 +3777,16 @@ function mapPanels() {
   if ($m('map-status')) $m('map-status').textContent = st.state === 'ready' ? st.plugins + ' plugins · ' + (st.load_order_source || '') + (d.age != null ? ' · position ' + (d.age < 3 ? 'live' : Math.round(d.age) + ' s old') : ' · no live position yet') : st.state === 'error' ? 'Map error: ' + st.error : 'Reading your load order…';
   if (!$m('map-actors')) return;
   const px = p ? p.x : 0, py = p ? p.y : 0;
-  const actors = (d.actors || []).map(a => Object.assign({ dist:Math.hypot(a.x - px, a.y - py) }, a)).sort((a, b) => a.dist - b.dist).slice(0, 14);
+  const actors = (d.actors || []).map(a => Object.assign({ dist:Math.hypot(a.x - px, a.y - py) }, a)).sort((a, b) => a.dist - b.dist);
+  const phases = {
+    gathering: 'Gathering NPCs', preparing: 'Preparing dialogue', speaking: 'NPCs talking',
+    between_lines: 'Conversation in progress', player_conversation: 'Player conversation',
+    waiting: 'Waiting for a nearby conversation', listen_off: 'Listen-in off',
+  };
+  const _stEl = $m('map-actor-status');
+  if (_stEl) _stEl.textContent = !p || d.age == null ? 'Waiting for the game…' :
+    d.age > 5 ? 'Last seen: ' + actors.length + ' actors · feed paused' :
+    actors.length + ' tracked · ' + (phases[d.scene_phase] || 'Live');
   $m('map-actors').innerHTML = actors.length ? actors.map(a => '<li><span class="dot ' + (a.dead ? 'dead' : (a.hostile || (a.disposition != null && a.disposition <= 0)) ? 'hostile' : a.creature ? 'crit' : '') + '"></span><span class="grow">' + mapEsc(a.name || 'Unknown') + (a.dead ? ' <span class="muted small">(dead)</span>' : '') + '</span><span class="muted small">' + mapDist(a.dist) + ' ' + mapBearing(a.x - px, a.y - py) + '</span></li>').join('') : '<li class="muted">No one nearby.</li>';
   const doors = (l.doors || []).filter(x => x.to).map(x => Object.assign({ dist:Math.hypot(x.x - px, x.y - py) }, x)).sort((a, b) => a.dist - b.dist);
   const seen = new Set();

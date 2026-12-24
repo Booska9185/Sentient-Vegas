@@ -130,6 +130,9 @@ _GIVE_TAG_RE = re.compile(r"\[\s*(?:" + _GIVE_TAG_PATTERN + r")\s*:\s*[^\]]*\]",
 _REQUEST_TAG_RE = re.compile(r"\[\s*(?:" + _REQUEST_TAG_PATTERN + r")\s*:\s*[^\]]*\]", re.IGNORECASE)
 
 
+MAX_ITEM_TRANSFER_COUNT = 10_000
+
+
 def is_protected_quest_item(item_id: str) -> bool:
     """Return True if *item_id* is a protected main-quest item or major artifact."""
     if not item_id:
@@ -150,6 +153,133 @@ def _normalize_item_id(item_id: str) -> str:
     return clean
 
 
+def _item_aliases(value: Any) -> set[str]:
+    clean = str(value or "").strip().strip("\"'").lower()
+    if not clean:
+        return set()
+    vals = {clean}
+    if clean.startswith("0x"):
+        vals.add(clean[2:])
+    return vals | {_normalize_item_id(v).lower() for v in vals}
+
+
+def _positive_count(value: Any) -> int:
+    if type(value) is int:
+        return max(0, value)
+    if isinstance(value, str) and len(value) <= 12 and value.isascii() and value.isdecimal():
+        return int(value)
+    return 0
+
+
+def _inventory_count(inventory: Any, item_id: str) -> int | None:
+    if not isinstance(inventory, list):
+        return None
+    wanted = _item_aliases(item_id)
+    return sum(_positive_count(entry.get("count", entry.get("quantity")))
+               for entry in inventory if isinstance(entry, dict)
+               and any(wanted & _item_aliases(entry.get(k))
+                       for k in ("id", "recordId", "formId", "name")))
+
+
+def bound_item_transfers(items: list[dict[str, Any]], inventory: Any, *,
+                         npc_name: str = "NPC", direction: str = "requested") -> tuple[list[dict[str, Any]], list[str]]:
+    """Bound proposals by one finite, identity-resolved source inventory ledger.
+
+    This is proposal-time evidence only; it is not an engine execution receipt.
+    """
+    kept: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    label = "player inventory" if direction == "requested" else "NPC inventory"
+    ledger: dict[str, dict[str, Any]] = {}
+    for entry in inventory if isinstance(inventory, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        fields = {k: str(entry.get(k) or "").strip() for k in ("id", "recordId", "formId", "name")}
+        record = fields["recordId"] or fields["id"] or fields["formId"]
+        if not record:
+            continue
+        key = str(fields["formId"] or record).lower().removeprefix("0x")
+        if "caps001" in _item_aliases(key):
+            key = "caps001"
+        aliases = set().union(*(_item_aliases(v) for v in fields.values()))
+        row = ledger.setdefault(key, {"aliases": set(), "remaining": 0, "record": record, "name": fields["name"]})
+        row["aliases"].update(aliases)
+        row["remaining"] += _positive_count(entry.get("count", entry.get("quantity")))
+    accepted: dict[str, dict[str, Any]] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        wanted = _item_aliases(item_id)
+        count = _positive_count(item.get("count", 1))
+        if not wanted or count <= 0:
+            reasons.append(f"{item_id}: non-positive count")
+            continue
+        if not isinstance(inventory, list):
+            reasons.append(f"{item_id}: {label} snapshot unavailable")
+            continue
+        matches = [key for key, row in ledger.items() if wanted & row["aliases"]]
+        if len(matches) != 1:
+            reasons.append(f"{item_id}: ambiguous inventory identity" if matches else f"{item_id}: not present in {label}")
+            continue
+        key = matches[0]
+        row = ledger[key]
+        if any(is_protected_quest_item(alias) for alias in row["aliases"]):
+            reasons.append(f"{item_id}: protected inventory identity")
+            continue
+        prior = accepted.get(key, {}).get("count", 0)
+        bounded = min(count, row["remaining"], MAX_ITEM_TRANSFER_COUNT - prior)
+        if bounded <= 0:
+            reasons.append(f"{item_id}: not present in {label} or proposal budget exhausted")
+            continue
+        if bounded != count:
+            reasons.append(f"{item_id}: bounded {count} to {bounded}")
+        row["remaining"] -= bounded
+        if key not in accepted:
+            result = dict(item)
+            result.update(id=_normalize_item_id(row["record"]), count=bounded)
+            if row["name"]:
+                result["name"] = row["name"]
+            accepted[key] = result
+            kept.append(result)
+        else:
+            accepted[key]["count"] += bounded
+    if reasons:
+        print(f"[AI CORE SECURITY] Bounded {direction} item transfer for {npc_name}: {reasons}")
+    return kept, reasons
+
+
+def explicit_item_tag_counts(reply_text: str) -> tuple[int, int]:
+    """Count raw requested and offered tags before the legacy parser filters them."""
+    text = str(reply_text or "")
+    return len(_REQUEST_TAG_RE.findall(text)), len(_GIVE_TAG_RE.findall(text))
+
+
+def validate_trade_proposals(requested_items, offered_items, request_data, *,
+                             npc_name="NPC", explicit_counts=(0, 0)):
+    """Accept only a complete, finite, single-direction proposal, never a partial trade."""
+    reasons = []
+    if explicit_counts != (0, 0) and explicit_counts != (len(requested_items), len(offered_items)):
+        reasons.append("malformed, blocked, or duplicate explicit item tag")
+    if requested_items and offered_items:
+        reasons.append("mixed request/offer unsupported")
+    player_data = request_data.get("player_data")
+    target_data = request_data.get("target_data")
+    req, req_reasons = bound_item_transfers(requested_items,
+        player_data.get("inventory") if isinstance(player_data, dict) else None,
+        npc_name=npc_name, direction="requested")
+    offer, offer_reasons = bound_item_transfers(offered_items,
+        target_data.get("inventory") if isinstance(target_data, dict) else None,
+        npc_name=npc_name, direction="offered")
+    reasons.extend(req_reasons + offer_reasons)
+    if len(req) != len(requested_items) or len(offer) != len(offered_items):
+        reasons.append("duplicate or unresolvable inventory identity")
+    if reasons:
+        print(f"[AI CORE SECURITY] Rejected full item proposal for {npc_name}: {reasons}")
+        return [], [], reasons
+    return req, offer, []
+
+
 def _parse_item_tags(tag_pattern: str, reply_text: str) -> list[tuple[str, int]]:
     """Parse ``[TAG: count item]``, ``[TAG: item, count]``, or ``[TAG: item]`` tags."""
     items: list[tuple[str, int]] = []
@@ -162,17 +292,27 @@ def _parse_item_tags(tag_pattern: str, reply_text: str) -> list[tuple[str, int]]
         arg = raw_arg.strip()
         if not arg:
             continue
+        # Native inventory uses eight-digit FormIDs; explicit FormID,count wins
+        # over the legacy count-first syntax when both fields are numeric.
+        m_form_count = re.fullmatch(r"((?:0[xX])?[0-9A-Fa-f]{8})\s*[:,]\s*(\d+)", arg)
+        if m_form_count:
+            item_name, count_text = m_form_count.groups()
+            norm_id = _normalize_item_id(item_name)
+            count = _positive_count(count_text)
+            if count > 0 and not any(it[0] == norm_id for it in items):
+                items.append((norm_id, count))
+            continue
         # Pattern 1: Count first: [TAG: 10 Caps001] or [TAG: 10, Caps001]
         m_count_first = re.match(r"^(\d+)[\s,:]+(.+)$", arg)
         if m_count_first:
-            count = int(m_count_first.group(1))
+            count = _positive_count(m_count_first.group(1))
             item_name = m_count_first.group(2)
         else:
             # Pattern 2: Item first: [TAG: item_id, count] / [TAG: item_id: count] / [TAG: item_id count] / [TAG: item_id]
             m_item_count = re.match(r"^(.+?)(?:\s*[,:]\s*|\s+)(\d+)$", arg)
             if m_item_count:
                 item_name = m_item_count.group(1)
-                count = int(m_item_count.group(2))
+                count = _positive_count(m_item_count.group(2))
             else:
                 item_name = arg
                 count = 1

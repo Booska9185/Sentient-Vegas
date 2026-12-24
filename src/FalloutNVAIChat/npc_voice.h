@@ -19,6 +19,8 @@ bool NpcVoiceAvailable();
 std::uint32_t NpcVoicePrepare(const std::string& audioFileRel, std::uint32_t voiceTypeId);
 enum class SlotState { Pending, Ready, Failed };
 SlotState NpcVoiceState(std::uint32_t ticket);
+// Marks a still-Pending ticket Failed so presentation can stop waiting and avoid Speakers-before-lip.
+void NpcVoiceFail(std::uint32_t ticket, const char* reason);
 // Plays a prepared slot from the speaker. toPlayer: SayTo the player (conversation) instead of Say (scenes).
 bool NpcVoiceSpeak(std::uint32_t ticket, std::uint32_t speakerRefId, bool toPlayer);
 

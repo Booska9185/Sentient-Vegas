@@ -26,6 +26,7 @@ struct ActorInfo {
     double health = 0.0;
     double disposition = -1.0;  // toward the player; -1 when the engine reported nothing
     float distance = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 
 struct InvItem {
@@ -62,6 +63,7 @@ bool ReadActiveDialogMenu(DialogMenuLine& out);
 bool IsLivingActor(TESObjectREFR* ref);
 bool Describe(TESObjectREFR* ref, ActorInfo& out);
 std::vector<ActorInfo> NearbyActors(float radius, std::size_t limit);
+std::vector<ActorInfo> NearbyCorpses(float radius, std::size_t limit);
 std::vector<InvItem> ActorItems(TESObjectREFR* ref);
 float ActorDistance(TESObjectREFR* a, TESObjectREFR* b);
 TESObjectREFR* NearestActor(float radius);
@@ -83,6 +85,7 @@ std::string WeatherText();
 std::string PlayerDataJson();
 std::string TargetDataJson(const ActorInfo& actor);
 std::string NearbyJson(float radius);
+std::string CellObjectsJson(float radius);
 std::string HeardNearbyJson(float range);
 
 // Engine condition evaluators (the same ones the game's scripts and dialogue conditions use).
@@ -111,17 +114,19 @@ bool ProbeHead(TESObjectREFR* ref, HeadProbe& out);
 bool UsingFurniture(TESObjectREFR* ref);
 bool Detects(TESObjectREFR* who, TESObjectREFR* target);
 bool InCombat(TESObjectREFR* ref);
+TESObjectREFR* CombatTargetOf(TESObjectREFR* ref);  // live combat target; null when none / unreadable
 bool WeaponOut(TESObjectREFR* ref);
 bool Sneaking(TESObjectREFR* ref);
 bool Talking(TESObjectREFR* ref);
 bool Sleeping(TESObjectREFR* ref);
+double SitState(TESObjectREFR* ref);  // GetSitting: 0 standing, 2 sitting down, 3 seated, 4 standing up
 // FalloutNV.exe 1.4.0.525 Actor::StopDialogue, vtable slot 0x288 (high, reviewed).
 void CutVanillaDialogue(std::uint32_t refId);
 bool SameInteriorCell(TESObjectREFR* a, TESObjectREFR* b);
 bool SamePlace(TESObjectREFR* a, TESObjectREFR* b);  // same interior cell, or outdoors in the same worldspace
 // Can the player hear someone speaking at a normal voice? Walls and floors block it (2026-12-07). Used both to pick
 // conversations the player can overhear and to decide whether each world-talk line is heard at all.
-enum class Hearing { Heard, TooFar, Blocked, OtherPlace };
+enum class Hearing { Heard, TooFar, Blocked, OtherPlace, SceneUnavailable };
 Hearing PlayerHears(TESObjectREFR* who, float range);
 const char* HearingText(Hearing h);
 double GameHour();
@@ -140,6 +145,13 @@ struct QuestStage {
 std::vector<QuestStage> RunningQuestStages();
 
 // Finds a TESGlobal by editor name (globals keep their names at runtime); returns its value slot or null.
+TESObjectREFR* ConversationTravelMarker(std::uint32_t* markerId = nullptr);
+std::uint32_t ConversationTravelPackageId();
+std::uint32_t ConversationTravelPackageId(int walkerIndex);
+bool PlaceReferenceAt(TESObjectREFR* ref, TESObjectREFR* target);
+bool ConversationTravelActive(TESObjectREFR* actor);
+bool ConversationTravelActive(TESObjectREFR* actor, std::uint32_t packageId);
+bool ConversationSight(TESObjectREFR* a, TESObjectREFR* b);
 float* FindGlobalValue(const char* editorName, std::uint32_t* formId = nullptr);
 
 }  // namespace fnvai

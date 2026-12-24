@@ -59,6 +59,20 @@ UNSAFE_GAMEPLAY_HOTKEYS = frozenset({"V"})
 MAX_POST_BODY_BYTES = 1_048_576
 
 
+_NATIVE_KEYS = {
+    "HOTKEY_TALK": ("talk", "K"), "MICROPHONE_HOTKEY": ("mic", "V"),
+    "HOTKEY_LISTEN": ("listen", "L"), "HOTKEY_DESCRIBE": ("describe", "O"),
+    "HOTKEY_ACCEPT": ("accept", "Y"), "HOTKEY_DECLINE": ("decline", "N"),
+}
+
+
+def _native_key(disk, key, default):
+    alias, letter = _NATIVE_KEYS[key]
+    for name in (key,):
+        default = _normalize_hotkey(disk.get(name) or disk.get(letter), default)
+    return default
+
+
 def _normalize_hotkey(raw: object, default: str) -> str:
     """Same token set as FalloutNVAIChat ParseVirtualKey (full names, not first letter)."""
     s = re.sub(r"[\s_-]+", "", str(raw or "").strip().upper())
@@ -153,11 +167,23 @@ class ControlPanelBackend:
                 data = {"pose": dict(pose), "actors": [], "at": 0}
         return data
 
+    def _named_map_actors(self, actors: Any) -> list[Any]:
+        names = self._assigned_actor_names()
+        named: list[Any] = []
+        for raw in actors or []:
+            if not isinstance(raw, Mapping):
+                named.append(raw)
+                continue
+            actor = dict(raw)
+            actor["name"] = self._display_actor_name(actor, names)
+            named.append(actor)
+        return named
+
     def get_map(self) -> dict[str, Any]:
         lm = self.live_map
         feed = self._live_pose()
         pose = feed.get("pose") or {}
-        out: dict[str, Any] = {"status": lm.status(), "pose": pose or None, "actors": feed.get("actors") or [],
+        out: dict[str, Any] = {"status": lm.status(), "pose": pose or None, "actors": self._named_map_actors(feed.get("actors") or []),
                                "age": round(time.time() - float(feed.get("at") or 0), 1) if feed.get("at") else None}
         if lm.ready():
             from . import live_map
@@ -198,10 +224,19 @@ class ControlPanelBackend:
 
     def _display_actor_name(self, ent: Mapping[str, Any], names: dict[str, str]) -> str:
         vanilla = str(ent.get("name") or "Unknown")
-        ref = str(ent.get("refId") or ent.get("instance_id") or "").lower()
-        base = str(ent.get("id") or "").lower().removeprefix("0x")
-        for key in (f"{base}#{ref}" if base and ref else "", ref):
-            shown = names.get(key) if key else ""
+        ref = str(ent.get("refId") or ent.get("instance_id") or "").lower().removeprefix("0x")
+        base = str(ent.get("base") or ent.get("id") or "").lower().removeprefix("0x")
+        # The live map puts the reference form in id and has no refId. character_names is also keyed by that ref alone.
+        pose_id = str(ent.get("id") or "").lower().removeprefix("0x")
+        keys = []
+        if base and ref:
+            keys.append(f"{base}#{ref}")
+        if ref:
+            keys.append(ref)
+        elif pose_id:
+            keys.append(pose_id)
+        for key in keys:
+            shown = names.get(key) or ""
             if shown:
                 return shown
         return vanilla
@@ -267,6 +302,8 @@ class ControlPanelBackend:
         env_file = self.env_path if self.env_path.exists() else (self.root / "env_template.txt")
         values: dict[str, str] = {}
         for key in EDITABLE_SETTING_KEYS:
+            if key in DEFAULT_HOTKEYS:
+                continue  # native LoadConfig reads only hotkeys.json
             val = read_setting(key, environ={}, env_path=env_file)
             if val is not None:
                 values[key] = val
@@ -276,18 +313,17 @@ class ControlPanelBackend:
                 disk = json.loads(hk_path.read_text(encoding="utf-8"))
                 if isinstance(disk, dict):
                     for hk, default_val in DEFAULT_HOTKEYS.items():
-                        if disk.get(hk):
-                            values[hk] = _normalize_hotkey(disk[hk], default_val)
+                        values[hk] = _native_key(disk, hk, default_val)
             except (OSError, json.JSONDecodeError):
                 pass
         for hk, default_val in DEFAULT_HOTKEYS.items():
             values.setdefault(hk, default_val)
         values.setdefault("API_PROVIDER", "local")
         values.setdefault("LOCAL_LLM_URL", "http://127.0.0.1:1234/v1")
-        values.setdefault("LOCAL_LLM_MODEL", "google/gemma-4-12b-qat")
+        values.setdefault("LOCAL_LLM_MODEL", "google/gemma-4-e2b")
         values.setdefault("PRIMARY_MODEL", "gemini-3.1-flash-lite")
         values.setdefault("FALLBACK_MODEL", "gemini-3.1-flash-lite")
-        values.setdefault("LIGHTWEIGHT_MODEL", "google/gemma-4-12b-qat")
+        values.setdefault("LIGHTWEIGHT_MODEL", "google/gemma-4-e2b")
         values.setdefault("MIC_ENABLED", "true")
         values.setdefault("VOICE_OUTPUT_ENABLED", "false")
         values.setdefault("AMBIENT_BARKS_ENABLED", "true")
@@ -358,11 +394,12 @@ class ControlPanelBackend:
                 except (OSError, json.JSONDecodeError):
                     existing = {}
             hotkeys_payload = {
-                hk: _normalize_hotkey(
-                    clean_updates.get(hk) or existing.get(hk) or default_val,
+                **{k: v for k, v in existing.items() if not any(k in pair for pair in _NATIVE_KEYS.values())},
+                **{hk: _normalize_hotkey(
+                    clean_updates.get(hk) or _native_key(existing, hk, default_val),
                     default_val,
                 )
-                for hk, default_val in DEFAULT_HOTKEYS.items()
+                for hk, default_val in DEFAULT_HOTKEYS.items()}
             }
             self.config_dir.mkdir(parents=True, exist_ok=True)
             hk_path.write_text(json.dumps(hotkeys_payload, indent=2) + "\n", encoding="utf-8")
@@ -473,7 +510,7 @@ class ControlPanelBackend:
             "supervisor": sup_data,
             "provider": settings.get("API_PROVIDER", "local"),
             "model": (
-                settings.get("LOCAL_LLM_MODEL", "google/gemma-4-12b-qat")
+                settings.get("LOCAL_LLM_MODEL", "google/gemma-4-e2b")
                 if settings.get("API_PROVIDER", "local") == "local"
                 else settings.get("PRIMARY_MODEL", "gemini-2.5-flash")
             ),
@@ -483,6 +520,7 @@ class ControlPanelBackend:
             "voice_enabled": settings.get("VOICE_OUTPUT_ENABLED", "false").lower() == "true",
             "voice_ready": voice_ready,
             "active_world_id": active_world,
+            "snapshot_at": self._snapshot_at(env_json) if player_summary else None,
             "active_cell": active_cell,
             "weather": weather,
             "game_time": game_time,
@@ -1024,6 +1062,13 @@ class ControlPanelBackend:
         out["category"] = "Caps" if rtype == "CAPS" else self._ITEM_CATEGORIES.get(rtype, "Misc")
         return out
 
+    @staticmethod
+    def _snapshot_at(path: Path) -> str | None:
+        try:
+            return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+        except OSError:
+            return None
+
     def get_character(self, world_id: str = "") -> dict[str, Any]:
         """The player's character sheet, from the live environment snapshot (Morrowind parity)."""
         wid = _safe_id(world_id or self.active_world_id())
@@ -1037,7 +1082,7 @@ class ControlPanelBackend:
             if player.get(key) not in (None, ""):
                 sheet[key] = player[key]
         for key in ("name", "race", "level", "bounty", "reputation", "karma", "gender", "gold", "caps"):
-            if sheet.get(key) in (None, "") and player.get(key) not in (None, ""):
+            if player.get(key) not in (None, ""):
                 sheet[key] = player[key]
         if not sheet.get("class") and player.get("class"):
             sheet["class"] = {"name": player.get("class"), "major": [], "minor": []}
@@ -1048,9 +1093,10 @@ class ControlPanelBackend:
             sheet["skills"] = [{"name": k, "current": v} for k, v in sorted(player["skills"].items())]
         if isinstance(player.get("stats"), Mapping):
             sheet["stats"] = dict(player["stats"])
-        if not sheet.get("factions") and isinstance(player.get("factions"), list):
+        if isinstance(player.get("factions"), list):
             sheet["factions"] = player["factions"]
-        sheet["active_quests"] = player.get("active_quests") or player.get("quests") or []
+        sheet["snapshot_at"] = self._snapshot_at(wdir / "environment.json") if player else None
+        sheet["active_quests"] = player.get("active_quests", player.get("quests")) or []
         sheet["inventory"] = [self._with_item_category(i) for i in (player.get("inventory") or []) if isinstance(i, Mapping)]
         sheet["perks"] = [x for x in (player.get("perks") or []) if isinstance(x, Mapping)]
         sheet["reputations"] = [x for x in (player.get("reputations") or []) if isinstance(x, Mapping)]
@@ -1067,7 +1113,7 @@ class ControlPanelBackend:
         character = self.get_character(wid)
         organic = self._read_json_file(self.worlds_dir / wid / "organic_quests.json")
         organic = [q for q in organic if isinstance(q, dict)] if isinstance(organic, list) else []
-        return {"world_id": wid, "journal": character.get("active_quests") or [], "organic": organic}
+        return {"world_id": wid, "snapshot_at": character.get("snapshot_at"), "journal": character.get("active_quests") or [], "organic": organic}
 
     def queue_quick_chat(self, text: str) -> dict[str, Any]:
         """Queue a player-spoken chat line for the NVSE plugin to deliver in-game."""
@@ -2017,8 +2063,15 @@ class WebControlPanelServer:
                             self._send_bytes(blob, "application/octet-stream")
                     else:
                         self._send_json({"error": "Not found"}, status=404)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    return
                 except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
+                    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+                        return
+                    try:
+                        self._send_json({"error": str(exc)}, status=500)
+                    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+                        return
 
             def do_POST(self) -> None:
                 if not self._validate_post():

@@ -58,6 +58,12 @@ constexpr UInt8 kFormType_Weather = kFormType_TESWeather;
 constexpr UInt8 kFormType_Container = kFormType_TESObjectCONT;
 constexpr UInt8 kFormType_Door = kFormType_TESObjectDOOR;
 constexpr UInt8 kFormType_Terminal = kFormType_BGSTerminal;
+constexpr UInt8 kFormType_Activator = 0x15;
+constexpr UInt8 kFormType_Furniture = 0x23;
+constexpr UInt8 kFormType_Light = 0x1E;
+constexpr UInt8 kFormType_Static = 0x20;
+constexpr UInt8 kFormType_MoveableStatic = 0x21;
+constexpr UInt8 kFormType_Projectile = 0x33;
 
 enum ExtraType : UInt8 {
     kExtraData_ContainerChanges = 0x15,
@@ -173,7 +179,11 @@ struct TESNPC : TESActorBase {
     TESForm* classID;
 };
 
-struct TESCreature : TESActorBase {};
+struct TESCreature : TESActorBase {
+    char pad10C[0x128 - 0x10C];
+    TESCreature* creatureTemplate;  // FOSE/NVSE: templated CREA voice often lives here
+};
+static_assert(offsetof(TESCreature, creatureTemplate) == 0x128, "TESCreature.creatureTemplate");
 
 struct TESObjectARMO : TESForm {
     char pad018[0x70 - 0x18];
@@ -245,9 +255,13 @@ struct ExtraFactionChanges : BSExtraData {
     TList<FactionListData>* data;
 };
 
+struct TESObjectREFR;
+
 struct TESObjectCELL : TESForm {
     TESFullName fullName;
-    char pad024[0xC0 - 0x24];
+    char pad024[0xAC - 0x24];
+    TList<TESObjectREFR> objectList;
+    char padObjectList[0xC0 - 0xAC - sizeof(TList<TESObjectREFR>)];
     TESForm* worldSpace;
 };
 
@@ -260,6 +274,10 @@ struct TESObjectREFR : TESForm {
     TESObjectCELL* parentCell;
     ExtraDataList extraDataList;
     void* renderState;
+};
+
+struct MobileObject : TESObjectREFR {
+    void* baseProcess;  // HighProcess* when the actor is loaded
 };
 
 struct PlayerCharacter : TESObjectREFR {
@@ -300,6 +318,7 @@ using BGSNote = TESForm;
 
 static_assert(sizeof(TESForm) == 0x18, "TESForm");
 static_assert(sizeof(TESObjectREFR) == 0x68, "TESObjectREFR");
+static_assert(offsetof(MobileObject, baseProcess) == 0x68, "baseProcess");
 static_assert(offsetof(TESObjectREFR, baseForm) == 0x20, "baseForm");
 static_assert(offsetof(TESObjectREFR, position) == 0x30, "position");
 static_assert(offsetof(TESObjectREFR, parentCell) == 0x40, "parentCell");
@@ -309,6 +328,7 @@ static_assert(offsetof(TESNPC, race) == 0x110, "TESNPC.race");
 static_assert(offsetof(TESNPC, classID) == 0x130, "TESNPC.classID");
 static_assert(offsetof(TESObjectARMO, partMask) == 0x74, "ARMO.partMask");
 static_assert(offsetof(TESObjectCLOT, partMask) == 0x6C, "CLOT.partMask");
+static_assert(offsetof(TESObjectCELL, objectList) == 0xAC, "CELL.objectList");
 static_assert(offsetof(TESObjectCELL, worldSpace) == 0xC0, "CELL.worldSpace");
 static_assert(offsetof(InterfaceManager, currentMode) == 0x0C, "currentMode");
 static_assert(offsetof(InterfaceManager, crosshairRef) == 0xFC, "crosshair");

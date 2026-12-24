@@ -4,9 +4,11 @@
 #include <mmsystem.h>
 
 #include <deque>
+#include <vector>
 
 #include "common.h"
 #include "controller.h"
+#include "game_state.h"
 #include "npc_voice.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -24,12 +26,21 @@ using MenuAddTileFn = void*(__thiscall*)(void*, void*, const char*, std::uint32_
 // --- AI indicator: a vault-boy icon in the top-right corner and a right-aligned label left of it --------------
 // Vegas UI alpha is 0..255 (as in Fallout 3, where 1.0f was 1/255 and invisible).
 constexpr float kIndicatorAlpha = 255.0f;
+constexpr float kHudFullAlpha = 255.0f;
+constexpr float kHudStatusAlpha = 235.0f;
+// Keep the persistent control/status line below the subtitle band (FO3 parity).
+constexpr float kHudStatusYOffset = 80.0f;
 void* g_indHud = nullptr;
 void* g_iconTile = nullptr;
 void* g_labelTile = nullptr;
+void* g_statusHud = nullptr;
+void* g_statusRect = nullptr;
+void* g_statusTile = nullptr;
 std::string g_status;
 std::string g_shownStatus;
+std::string g_shownCenterStatus;
 std::uint64_t g_statusWriteMs = 0;
+std::uint64_t g_centerStatusWriteMs = 0;
 
 std::string StatusIconName(const std::string& status) {
     if (status.rfind("icon:", 0) != 0) return std::string();
@@ -39,8 +50,50 @@ std::string StatusIconName(const std::string& status) {
 
 std::string StatusIconLabel(const std::string& status) {
     if (status.rfind("icon:", 0) != 0) return std::string();
+    // Belt-and-suspenders with controller Indicator(): while sneaking, never draw a corner
+    // label — vanilla HIDDEN/DETECTED owns the top-center band.
+    if (Sneaking(Player())) return std::string();
     const std::size_t bar = status.find('|');
-    return bar == std::string::npos ? std::string() : status.substr(bar + 1);
+    if (bar == std::string::npos) return std::string();
+    std::string label = status.substr(bar + 1);
+    if (label.size() > 72) label = label.substr(0, 69) + "...";
+    return label;
+}
+
+// Fallout's HUD tiles are CP1252. Map common UTF-8 punctuation so em dashes / smart quotes do not become mojibake.
+std::string SanitizeForHud(const std::string& utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8.data());
+    const std::size_t n = utf8.size();
+    for (std::size_t i = 0; i < n;) {
+        unsigned char c = p[i];
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+            ++i;
+            continue;
+        }
+        if (c == 0xE2 && i + 2 < n && p[i + 1] == 0x80) {
+            unsigned char b2 = p[i + 2];
+            if (b2 == 0x94 || b2 == 0x93) { out += '-'; i += 3; continue; }         // em/en dash
+            if (b2 == 0x98 || b2 == 0x99) { out += '\''; i += 3; continue; }        // smart single quotes
+            if (b2 == 0x9C || b2 == 0x9D) { out += '"'; i += 3; continue; }         // smart double quotes
+            if (b2 == 0xA6) { out += "..."; i += 3; continue; }                     // ellipsis
+        }
+        if (c == 0xC2 && i + 1 < n && p[i + 1] == 0xA0) { out += ' '; i += 2; continue; }  // NBSP
+        if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            std::uint32_t cp = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+            if (cp <= 0xFF) out += static_cast<char>(cp);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return out;
 }
 
 const char* StatusIconFile(const std::string& status) {
@@ -59,6 +112,8 @@ const char* StatusIconFile(const std::string& status) {
 // tried once per HUD: a HUD replacer without one keeps whichever tile did attach, and nothing is re-added
 // every refresh (Codex review 13:19).
 void EnsureIndicatorTiles(void* hud) {
+    // Do not add tiles while a loading menu owns the screen. That drops the load movie to black.
+    if (IsMenuMode()) return;
     if (hud == g_indHud) return;
     g_indHud = hud;
     g_iconTile = nullptr;
@@ -95,8 +150,9 @@ void EnsureIndicatorTiles(void* hud) {
         if (label && !IsBadReadPtr(label, 8)) {
             setFloat(label, addr::kTileValueSystemColor, 1.0f, true);
             setFloat(label, addr::kTileValueX, iconX - 8.0f, true);
-            setFloat(label, addr::kTileValueY, 26.0f, true);
-            setFloat(label, addr::kTileValueWrapWidth, 520.0f, true);
+            // Y is the bottom of a wrapped label. An error is two lines, and Y=26 put the first line above the screen.
+            setFloat(label, addr::kTileValueY, 58.0f, true);
+            setFloat(label, addr::kTileValueWrapWidth, 300.0f, true);
             setFloat(label, addr::kTileValueBrightness, kIndicatorAlpha, true);
             setFloat(label, addr::kTileValueAlpha, 0.0f, true);
             setFloat(label, addr::kTileValueVisible, 0.0f, true);
@@ -158,15 +214,94 @@ void LogSubtitleState(const std::string& text, const char* state) {
     Log("HUD subtitle %s: len=%u text=%.120s", state, static_cast<unsigned>(text.size()), text.c_str());
 }
 
+void ConfigureStatusTile(void* tile, float rectWidth) {
+    if (!tile || IsBadReadPtr(tile, 8)) return;
+    auto setFloat = reinterpret_cast<TileSetFloatFn>(addr::kTileSetFloatValue);
+    setFloat(tile, addr::kTileValueBrightness, kHudFullAlpha, true);
+    setFloat(tile, addr::kTileValueSystemColor, 1.0f, true);
+    setFloat(tile, addr::kTileValueX, rectWidth * 0.5f, true);
+    setFloat(tile, addr::kTileValueWrapWidth, rectWidth, true);
+    setFloat(tile, addr::kTileValueY, kHudStatusYOffset, true);
+    setFloat(tile, addr::kTileValueAlpha, 0.0f, true);
+    setFloat(tile, addr::kTileValueVisible, 0.0f, true);
+}
+
+void EnsureStatusTile(void* hud, void* rectTile) {
+    if (IsMenuMode()) return;
+    if (hud == g_statusHud && rectTile == g_statusRect && g_statusTile && !IsBadReadPtr(g_statusTile, 8)) return;
+    g_statusHud = hud;
+    g_statusRect = rectTile;
+    g_statusTile = nullptr;
+    g_shownCenterStatus = "\x01";  // force a write once bound
+    if (!hud || !rectTile || IsBadReadPtr(hud, 8) || IsBadReadPtr(rectTile, 8)) return;
+    float rectWidth = 750.0f;
+    try {
+        float w = reinterpret_cast<TileGetFloatFn>(addr::kTileGetFloatValue)(rectTile, addr::kTileValueWidth);
+        if (w >= 200.0f && w <= 4096.0f) rectWidth = w;
+    } catch (...) {
+    }
+    try {
+        auto addTile = reinterpret_cast<MenuAddTileFn>(addr::kMenuAddTileFromTemplate);
+        void* status = addTile(hud, rectTile, "template_justify_center_text", 0);
+        if (status && !IsBadReadPtr(status, 8)) {
+            ConfigureStatusTile(status, rectWidth);
+            g_statusTile = status;
+            Log("HUD status tile bound: hud=%p rect=%p status=%p width=%.0f y=%.0f", hud, rectTile, g_statusTile,
+                rectWidth, kHudStatusYOffset);
+        }
+    } catch (...) {
+        g_statusTile = nullptr;
+        Log("HUD status tile template attach failed; center status stays off");
+    }
+}
+
+// Non-icon status (offers/requests) sits below the subtitle band. Icon states stay in the corner.
+void SyncStatusBelowSubtitles(bool subtitleShown) {
+    const bool iconStatus = g_status.rfind("icon:", 0) == 0;
+    const bool sneaking = Sneaking(Player());
+    const bool statusShown = !g_status.empty() && !subtitleShown && !iconStatus && !sneaking;
+    const std::string shown = statusShown ? g_status : std::string();
+    const std::uint64_t now = NowMs();
+    if (shown == g_shownCenterStatus && now - g_centerStatusWriteMs < 500) return;
+
+    void** slot = reinterpret_cast<void**>(addr::kHUDMainMenuPtr);
+    if (!slot || IsBadReadPtr(slot, sizeof(void*))) return;
+    void* hud = *slot;
+    if (!hud || IsBadReadPtr(hud, addr::kHudTileSubtitleRect + sizeof(void*))) return;
+    void* rectTile = *reinterpret_cast<void**>(static_cast<std::uint8_t*>(hud) + addr::kHudTileSubtitleRect);
+    if (!rectTile || IsBadReadPtr(rectTile, 8)) return;
+    try {
+        EnsureStatusTile(hud, rectTile);
+        if (!g_statusTile || IsBadReadPtr(g_statusTile, 8)) return;
+        auto setString = reinterpret_cast<TileSetStringFn>(addr::kTileSetStringValue);
+        auto setFloat = reinterpret_cast<TileSetFloatFn>(addr::kTileSetFloatValue);
+        setString(g_statusTile, addr::kTileValueString, shown.c_str(), true);
+        setFloat(g_statusTile, addr::kTileValueVisible, shown.empty() ? 0.0f : 1.0f, true);
+        setFloat(g_statusTile, addr::kTileValueAlpha, shown.empty() ? 0.0f : kHudStatusAlpha, true);
+        setFloat(g_statusTile, addr::kTileValueBrightness, kHudFullAlpha, true);
+        // Keep the subtitle rect visible while either dialogue or a center status line is up.
+        if (subtitleShown || statusShown) {
+            setFloat(rectTile, addr::kTileValueVisible, 1.0f, true);
+            setFloat(rectTile, addr::kTileValueAlpha, kHudFullAlpha, true);
+        }
+        g_shownCenterStatus = shown;
+        g_centerStatusWriteMs = now;
+    } catch (...) {
+        Log("HUD status tile write failed");
+        g_statusTile = nullptr;
+    }
+}
+
 bool SetHudSubtitle(const std::string& text) {
+    const std::string clean = SanitizeForHud(text);
     void** slot = reinterpret_cast<void**>(addr::kHUDMainMenuPtr);
     if (!slot || IsBadReadPtr(slot, sizeof(void*))) {
-        LogSubtitleState(text, "unavailable: HUDMainMenu pointer slot unreadable");
+        LogSubtitleState(clean, "unavailable: HUDMainMenu pointer slot unreadable");
         return false;
     }
     void* hud = *slot;
     if (!hud || IsBadReadPtr(hud, addr::kHudTileSubtitleRect + sizeof(void*))) {
-        LogSubtitleState(text, "unavailable: HUDMainMenu missing");
+        LogSubtitleState(clean, "unavailable: HUDMainMenu missing");
         return false;
     }
     auto* base = static_cast<std::uint8_t*>(hud);
@@ -175,26 +310,34 @@ bool SetHudSubtitle(const std::string& text) {
     bool wroteText = false;
     bool wroteRect = false;
     try {
+        auto setFloat = reinterpret_cast<TileSetFloatFn>(addr::kTileSetFloatValue);
+        const bool show = !clean.empty();
         if (textTile && !IsBadReadPtr(textTile, 8)) {
-            reinterpret_cast<TileSetStringFn>(addr::kTileSetStringValue)(textTile, addr::kTileValueString, text.c_str(), true);
+            reinterpret_cast<TileSetStringFn>(addr::kTileSetStringValue)(textTile, addr::kTileValueString, clean.c_str(), true);
+            // String alone stays invisible when the subtitle text tile's own alpha/visible is 0
+            // (subtitles option off, or the menu refresh hides the words).
+            setFloat(textTile, addr::kTileValueVisible, show ? 1.0f : 0.0f, true);
+            setFloat(textTile, addr::kTileValueAlpha, show ? kHudFullAlpha : 0.0f, true);
+            setFloat(textTile, addr::kTileValueBrightness, kHudFullAlpha, true);
             wroteText = true;
         }
         if (rectTile && !IsBadReadPtr(rectTile, 8)) {
-            const float vis = text.empty() ? 0.0f : 1.0f;
-            reinterpret_cast<TileSetFloatFn>(addr::kTileSetFloatValue)(rectTile, addr::kTileValueVisible, vis, true);
+            const bool keepRect = show || (!g_status.empty() && g_status.rfind("icon:", 0) != 0 && !Sneaking(Player()));
+            setFloat(rectTile, addr::kTileValueVisible, keepRect ? 1.0f : 0.0f, true);
             // Tile alpha is 0..255 (Fallout 3 found 1.0 left its subtitle box nearly invisible).
-            reinterpret_cast<TileSetFloatFn>(addr::kTileSetFloatValue)(rectTile, addr::kTileValueAlpha, text.empty() ? 0.0f : 255.0f, true);
+            setFloat(rectTile, addr::kTileValueAlpha, keepRect ? kHudFullAlpha : 0.0f, true);
             wroteRect = true;
         }
+        SyncStatusBelowSubtitles(!clean.empty());
     } catch (...) {
-        LogSubtitleState(text, "ERROR: tile write faulted");
+        LogSubtitleState(clean, "ERROR: tile write faulted");
         return false;
     }
     if (!wroteText || !wroteRect) {
-        LogSubtitleState(text, "ERROR: subtitle tile unavailable");
+        LogSubtitleState(clean, "ERROR: subtitle tile unavailable");
         return false;
     }
-    LogSubtitleState(text, "reasserted; visual delivery remains unverified");
+    LogSubtitleState(clean, "reasserted");
     return wroteText && wroteRect;
 }
 
@@ -207,9 +350,10 @@ struct Line {
     std::uint64_t fateAt = 0;
 };
 
-// The voice worker waits up to 100s for the daemon's .ogg and .lip. Leaving at 2.2s played the line
-// through the speakers before the mouth file existed, so Say and lip sync never started.
-constexpr std::uint64_t kMaxVoiceWaitMs = 100000;
+// Wait for the voice worker to finish copying a stable .ogg/.lip pair. The worker itself gives the
+// daemon a few seconds; this covers that plus a short queue. 2.2s used Speakers before the mouth
+// file existed; 100s left lines hung on Pending long after the pair had failed.
+constexpr std::uint64_t kMaxVoiceWaitMs = 12000;
 
 std::deque<Line> g_lines;
 void (*g_lineReporter)(const std::string&, LineFate) = nullptr;
@@ -230,70 +374,140 @@ double EstimateSeconds(const std::string& text) {
     return words * 0.38 + 0.8;
 }
 
-void ShowChunked(const std::string& speaker, const std::string& text, double seconds) {
-    // The HUD message box wraps poorly past ~110 characters; split on word boundaries.
-    const size_t kMax = 110;
-    std::string prefix = speaker.empty() ? "" : speaker + ": ";
-    std::string rest = text;
-    std::deque<std::string> chunks;
+struct SubStep {
+    std::string text;
+    std::uint64_t until = 0;
+};
+std::deque<SubStep> g_subSteps;
+
+// The whole line used to sit on screen at once, so the words were read before the voice reached them.
+// Each piece stays up for its share of the voice length.
+bool StartSubtitle(const std::string& speaker, const std::string& text, double seconds) {
+    g_subSteps.clear();
+    const std::string prefix = speaker.empty() ? std::string() : SanitizeForHud(speaker) + ": ";
+    std::string rest = SanitizeForHud(text);
+    std::vector<std::string> parts;
+    constexpr std::size_t kRoom = 100;
     while (!rest.empty()) {
-        size_t room = kMax - (chunks.empty() ? prefix.size() : 0);
+        const std::size_t room = kRoom > (parts.empty() ? prefix.size() : 0)
+                                     ? kRoom - (parts.empty() ? prefix.size() : 0)
+                                     : 40;
         if (rest.size() <= room) {
-            chunks.push_back(rest);
+            parts.push_back(rest);
             break;
         }
-        size_t cut = rest.rfind(' ', room);
+        std::size_t cut = rest.rfind(' ', room);
         if (cut == std::string::npos || cut < room / 2) cut = room;
-        chunks.push_back(rest.substr(0, cut));
+        parts.push_back(rest.substr(0, cut));
         rest.erase(0, cut);
-        while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        while (!rest.empty() && rest[0] == ' ') rest.erase(rest.begin());
     }
-    std::string shown = prefix;
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        if (i) shown += " ";
-        shown += chunks[i];
+    if (parts.empty()) return false;
+    double words = 0.0;
+    std::vector<double> share;
+    for (const std::string& part : parts) {
+        double n = 1.0;
+        for (char c : part) if (c == ' ') n += 1.0;
+        share.push_back(n);
+        words += n;
     }
-    SetHudSubtitle(shown);
-    g_activeSubtitle = shown;
-    (void)seconds;
+    if (seconds < 0.2) seconds = EstimateSeconds(text);
+    std::uint64_t at = NowMs();
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        at += static_cast<std::uint64_t>((share[i] / words) * seconds * 1000.0);
+        g_subSteps.push_back(SubStep{prefix + parts[i], at});
+    }
+    g_activeSubtitle = g_subSteps.front().text;
+    return SetHudSubtitle(g_activeSubtitle);
 }
 
+void AdvanceSubtitle() {
+    if (g_subSteps.size() < 2 || NowMs() < g_subSteps.front().until) return;
+    g_subSteps.pop_front();
+    g_activeSubtitle = g_subSteps.front().text;
+    SetHudSubtitle(g_activeSubtitle);
+}
+
+constexpr bool kUseVerifiedSpeakerFallback = false;
+constexpr bool kBridgeNativeLipWithVerifiedWav = false;
+
 void PlayFromSpeakers(const std::string& audio) {
+    if (audio.empty()) {
+        Log("Voice playback ERROR: Speakers fallback got empty audio path");
+        return;
+    }
     std::string path = GameRoot() + "Data\\";
     for (char c : audio) path += (c == '/') ? '\\' : c;
-    if (!PlaySoundA(path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) Log("Voice playback failed for %s", path.c_str());
+    if (path.size() >= MAX_PATH) {
+        Log("Voice playback ERROR: Speakers path too long len=%u", static_cast<unsigned>(path.size()));
+        return;
+    }
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        Log("Voice playback ERROR: generated WAV is missing path=%s", path.c_str());
+        return;
+    }
+    if (!PlaySoundA(path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+        Log("Voice playback ERROR: PlaySound rejected generated WAV path=%s", path.c_str());
+    else
+        Log("Voice playback: verified WAV accepted by host audio path=%s", path.c_str());
 }
 
 void Begin(const Line& line, LineFate fate) {
     const LineSpec& s = line.spec;
     const bool heard = fate == LineFate::Heard;
-    ReportLine(s, fate);
+    if (!s.autoTalk) ReportLine(s, fate);
     double secs = s.seconds > 0.2 ? s.seconds : EstimateSeconds(s.text);
     Log("Begin line: speaker=%s text=%.120s audio=%s ticket=%u state=%d%s", s.speaker.c_str(), s.text.c_str(),
         s.audioFile.empty() ? "-" : s.audioFile.c_str(), static_cast<unsigned>(line.ticket),
         line.ticket ? static_cast<int>(NpcVoiceState(line.ticket)) : -1, heard ? "" : " (out of the player's earshot)");
     if (heard) {
-        ShowChunked(s.speaker, s.text, secs);
+        const bool shown = StartSubtitle(s.speaker, s.text, secs);
+        if (s.autoTalk) {
+            // New six-turn receipts mean actual native HUD tile writes, not merely dequeued lines.
+            ReportLine(s, shown ? LineFate::Heard : LineFate::Dropped);
+            if (!shown) {
+                g_subSteps.clear();
+                g_activeSubtitle.clear();
+                Log("Auto Talk line not recorded: native subtitle tiles failed");
+                return;
+            }
+        }
     } else {  // said where the player cannot hear: the game's 3D sound fades it, and no words go on screen
+        g_subSteps.clear();
         g_activeSubtitle.clear();
         SetHudSubtitle("");
     }
     if (!s.audioFile.empty()) {
         const int voiceState = line.ticket ? static_cast<int>(NpcVoiceState(line.ticket)) : -1;
-        bool fromNpc = line.ticket && voiceState == static_cast<int>(SlotState::Ready) &&
-                       NpcVoiceSpeak(line.ticket, s.speakerRefId, s.toPlayer);
-        Log("Begin line audio route=%s", fromNpc ? "npc-unverified" : "speakers");
-        if (fromNpc) {
-            BeginSpeakerGaze(s.speakerRefId, s.sceneRequest, s.toPlayer);
-            Log("NPC voice WARNING: xNVSE accepted the dispatch, but the engine's selected audio has not been identity-verified ticket=%u text=%.120s",
-                static_cast<unsigned>(line.ticket), s.text.c_str());
-        }
-        if (!fromNpc && line.ticket)
-            Log("Playback diagnostic: NPC voice ticket=%u not ready (state=%d); solution=wait for stable OGG/LIP pair or use complete speaker fallback",
+        if (kUseVerifiedSpeakerFallback) {
+            Log("Playback diagnostic: native NV dispatch explicitly bypassed; ticket=%u state=%d; using verified WAV fallback",
                 static_cast<unsigned>(line.ticket), voiceState);
-        // World talk is said by its NPC or not at all: a flat desktop WAV would not fade with distance.
-        if (!fromNpc && s.worldTalk) Log("World talk line has no NPC voice; not played through the speakers: %s", s.speaker.c_str());
-        else if (!fromNpc) PlayFromSpeakers(s.audioFile);
+            if (!s.worldTalk || heard) PlayFromSpeakers(s.audioFile);
+        } else {
+            bool fromNpc = line.ticket && voiceState == static_cast<int>(SlotState::Ready) &&
+                           NpcVoiceSpeak(line.ticket, s.speakerRefId, s.toPlayer);
+            if (fromNpc) BeginSpeakerGaze(s.speakerRefId, s.sceneRequest, s.toPlayer);
+            Log("Begin line audio route=%s", fromNpc && !kBridgeNativeLipWithVerifiedWav ? "native-only" : "host-wav");
+            if (fromNpc && kBridgeNativeLipWithVerifiedWav) {
+                Log("Playback diagnostic: native NV lip calls returned; using verified WAV audio bridge ticket=%u",
+                    static_cast<unsigned>(line.ticket));
+                PlayFromSpeakers(s.audioFile);
+            }
+            if (fromNpc && !kBridgeNativeLipWithVerifiedWav)
+                Log("Playback diagnostic: native NV 3D speech accepted; desktop WAV bridge disabled ticket=%u",
+                    static_cast<unsigned>(line.ticket));
+            if (!fromNpc && line.ticket)
+                Log("Playback diagnostic: Speakers-instead-of-mouth ticket=%u state=%d; native NV / Say lip path unavailable",
+                    static_cast<unsigned>(line.ticket), voiceState);
+            if (!fromNpc && s.worldTalk && !heard)
+                Log("World talk line has no NPC voice; not played through the speakers (out of earshot): %s", s.speaker.c_str());
+            else if (!fromNpc) {
+                Log("Playback diagnostic: %s Speakers fallback ticket=%u path=%s",
+                    s.worldTalk ? "world talk desktop" : "desktop (no NPC mouth)",
+                    static_cast<unsigned>(line.ticket), s.audioFile.c_str());
+                PlayFromSpeakers(s.audioFile);
+            }
+        }
     }
     if (s.speakerRefId) g_lastSpeaker = s.speakerRefId;
     g_lineEndsAt = NowMs() + static_cast<std::uint64_t>(secs * 1000.0) + 250;
@@ -306,8 +520,9 @@ void Begin(const Line& line, LineFate fate) {
 
 void HudMessage(const std::string& text, float seconds) {
     if (text.empty()) return;
+    std::string clean = SanitizeForHud(text);
     char buf[224] = {};
-    strncpy_s(buf, text.c_str(), sizeof(buf) - 1);
+    strncpy_s(buf, clean.c_str(), sizeof(buf) - 1);
     try {
         reinterpret_cast<QueueUIMessageFn>(addr::kQueueUIMessage)(buf, 0, nullptr, nullptr, seconds);
     } catch (...) {
@@ -316,10 +531,12 @@ void HudMessage(const std::string& text, float seconds) {
 }
 
 void SetHudStatus(const std::string& status) {
-    if (status == g_status) return;
-    g_status = status;
-    Log("HUD status: %.120s", status.c_str());
+    std::string clean = SanitizeForHud(status);
+    if (clean == g_status) return;
+    g_status = clean;
+    Log("HUD status: %.120s", clean.c_str());
     SyncIndicator();
+    SyncStatusBelowSubtitles(!g_activeSubtitle.empty());
 }
 
 void QueueLine(const LineSpec& spec) {
@@ -352,6 +569,7 @@ void StopAllLines(bool touchWorld) {
     for (const Line& queued : g_lines) ReportLine(queued.spec, LineFate::Dropped);
     g_lines.clear();
     g_lineActive = false;
+    g_subSteps.clear();
     g_activeSubtitle.clear();
     SetHudSubtitle("");
     PlaySoundA(nullptr, nullptr, 0);
@@ -397,21 +615,31 @@ std::size_t QueuedLines() { return g_lines.size(); }
 
 void PresentationTick() {
     SyncIndicator();
+    SyncStatusBelowSubtitles(!g_activeSubtitle.empty());
     if (g_lineActive && NowMs() < g_lineEndsAt) {
         // HUDMainMenu refreshes its subtitle tree during normal frame work.
-        // Re-assert our line while it is active so a refresh cannot erase the
-        // generated dialogue after the initial tile write.
+        // Re-assert the current chunk so a refresh cannot erase the line.
+        AdvanceSubtitle();
         if (!g_activeSubtitle.empty()) SetHudSubtitle(g_activeSubtitle);
         return;
     }
     if (g_lineActive) EndSpeakerGaze(true);
     if (g_lineActive && g_lines.empty()) {
+        g_subSteps.clear();
         g_activeSubtitle.clear();
         SetHudSubtitle("");
     }
     g_lineActive = false;
     if (g_lines.empty()) return;
     Line& next = g_lines.front();
+    // A cast departure invalidates the remaining unsaid Autotalk lines, including player lines.
+    if (next.spec.autoTalk && !next.subtitleShown && !AutoTalkCastStillPresent(next.spec.sceneRequest)) {
+        ReportLine(next.spec, LineFate::Dropped);
+        g_lines.pop_front();
+        g_activeSubtitle.clear();
+        SetHudSubtitle("");
+        return;
+    }
     const std::uint64_t now = NowMs();
     // The mouth file can still be encoding. Show the words now; start Say when the file is ready.
     const bool waiting = next.ticket && NpcVoiceState(next.ticket) == SlotState::Pending && now - next.queuedAt < kMaxVoiceWaitMs;
@@ -432,17 +660,11 @@ void PresentationTick() {
         }
         if (next.fate == LineFate::Waiting) return;  // its NPC is still walking over to the others
     }
-    if (waiting) {
-        if (!next.subtitleShown && next.fate == LineFate::Heard) {
-            Log("Presentation waiting for voice ticket=%u; showing subtitle while pending", static_cast<unsigned>(next.ticket));
-            ShowChunked(next.spec.speaker, next.spec.text, next.spec.seconds);
-            next.subtitleShown = true;
-        }
-        return;
-    }
+    if (waiting) return;
     if (next.ticket && NpcVoiceState(next.ticket) == SlotState::Pending) {
-        Log("Playback diagnostic: voice ticket=%u exceeded wait window; solution=mark the generated pair failed instead of starting partial audio",
-            static_cast<unsigned>(next.ticket));
+        NpcVoiceFail(next.ticket, "presentation wait exceeded; recover with Speakers fallback if allowed");
+        Log("Playback diagnostic: voice ticket=%u exceeded %llums Pending window; marked Failed for faster recovery",
+            static_cast<unsigned>(next.ticket), static_cast<unsigned long long>(kMaxVoiceWaitMs));
     }
     Line line = next;
     g_lines.pop_front();

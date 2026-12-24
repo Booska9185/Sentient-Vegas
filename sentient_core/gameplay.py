@@ -248,3 +248,35 @@ def language_instruction(*, env_path: Union[str, Path, None] = None) -> str:
         f"place names, and any required tags, labels or format keywords (such as [GIVE_ITEM: ...], "
         f"RESPONDING_NPC:, NONE, or JSON keys) exactly as instructed, untranslated."
     )
+
+
+# ── Empty / sparse prop anti-hallucination (used by dialogue_context) ───────────
+PROP_SPARSE_MAX = 2  # at or below this count, force the sparse lock
+
+
+def prop_grounding_lines(allowed: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Structured allowed-props lock for prompts. Never invents telemetry entries.
+
+    Empty or sparse nearby/cell object lists must refuse invented named props/furniture
+    and push the model toward actors, combat, weather, work, and feeling instead.
+    """
+    props = [str(p).strip() for p in (allowed or ()) if str(p).strip()]
+    if not props:
+        return [
+            "- Allowed props: (none)",
+            "- EMPTY PROP LOCK: Do not invent named props, furniture, notes, holotapes, bottles, food, "
+            "weapons, keys, scrap, containers, counters, or anything 'on the table/floor'. "
+            "Prefer people present, combat, weather, work, and feelings only. Do not invent telemetry.",
+        ]
+    listed = "; ".join(props)
+    lines = [
+        f"- Allowed props: {listed}",
+        "- PROP LOCK: Name a physical prop only if it appears in Allowed props above. "
+        "Do not invent extra furniture, notes, holotapes, bottles, or clutter. Do not invent telemetry.",
+    ]
+    if len(props) <= PROP_SPARSE_MAX:
+        lines.append(
+            "- SPARSE PROP LOCK: Prop telemetry is thin. Prefer actors, combat, weather, and work over "
+            "object talk; refuse any named prop or furniture not listed in Allowed props."
+        )
+    return lines

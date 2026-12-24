@@ -8,8 +8,9 @@
 namespace fnvai {
 
 void HudMessage(const std::string& text, float seconds = 4.0f);
-// The AI indicator in the top-right corner: "icon:<name>|<label>" shows that icon with the label left of it;
-// "" hides it. Names: think, mic, listen, talk, hear, error, wait.
+// Icon statuses ("icon:<name>|<label>") draw in the top-right corner. Non-icon status (offers/requests)
+// sits below the subtitle band at kHudStatusYOffset. While sneaking, corner labels yield to HIDDEN/DETECTED.
+// Names: think, mic, listen, talk, hear, error, wait.
 void SetHudStatus(const std::string& status);
 
 // What becomes of a line of world talk: the player hears it, its NPC says it out of the player's earshot (a
@@ -27,6 +28,7 @@ struct LineSpec {
     std::uint32_t sceneRequest = 0;
     std::string lineKey;           // the AI's key for a scene line; reported back when it plays or is dropped
     bool worldTalk = false;
+    bool autoTalk = false;          // new full cast receipt-gated six-turn dialogue
     bool toPlayer = true;          // SayTo the player (conversation) or Say (overheard scenes)
 };
 

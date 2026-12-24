@@ -375,9 +375,9 @@ def export_active_actor_names(world_id: str) -> dict[str, str]:
         if db:
             try:
                 cur = db.cursor()
-                # Prefer rows from the exact active world_id over inherited rows
+                # Only current-world rows; intentional checkpoint copies rekey their inherited rows.
                 cur.execute(
-                    "SELECT id, name, world_id FROM character_names ORDER BY (world_id = ?) ASC",
+                    "SELECT id, name, world_id FROM character_names WHERE world_id = ?",
                     (world_id,),
                 )
                 for row in cur.fetchall():
@@ -443,14 +443,14 @@ def get_or_assign_stable_actor_name(
     try:
         cur = db.cursor()
         cur.execute(
-            "SELECT name FROM character_names WHERE id=? ORDER BY (world_id = ?) DESC LIMIT 1",
+            "SELECT name FROM character_names WHERE id=? AND world_id=? LIMIT 1",
             (storage_id, world_id),
         )
         existing = cur.fetchone()
         if existing and existing[0]:
             return str(existing[0])
 
-        cur.execute("SELECT name FROM character_names")
+        cur.execute("SELECT name FROM character_names WHERE world_id=?", (world_id,))
         used = {str(row[0]) for row in cur.fetchall() if row[0]}
         generated = name_generator.generate_lore_name(
             f"{world_id}|{storage_id}",

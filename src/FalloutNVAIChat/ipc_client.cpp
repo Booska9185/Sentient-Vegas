@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "common.h"
@@ -27,6 +28,8 @@ struct Job {
 std::mutex g_lock;
 std::condition_variable g_wake;
 std::deque<Job> g_jobs;
+std::deque<Job> g_sideJobs;
+std::set<std::uint32_t> g_parallelIds;
 std::deque<IpcFrame> g_frames;
 std::thread g_worker;
 std::atomic<bool> g_running{false};
@@ -38,8 +41,9 @@ std::atomic<SOCKET> g_activeSocket{INVALID_SOCKET};
 std::atomic<int> g_reachable{-1};
 
 void Push(IpcFrame frame) {
-    if (frame.requestId <= g_cancelledBelow.load()) return;
     std::lock_guard<std::mutex> lk(g_lock);
+    const bool parallel = g_parallelIds.count(frame.requestId) != 0;
+    if (!parallel && frame.requestId <= g_cancelledBelow.load()) return;
     g_frames.push_back(std::move(frame));
 }
 
@@ -89,7 +93,7 @@ bool RecvFrame(SOCKET s, std::string& carry, std::string& frame) {
     }
 }
 
-void Run(const Job& job) {
+void Run(const Job& job, bool cancelable) {
     SOCKET s = Connect();
     if (s == INVALID_SOCKET) {
         if (job.streaming) Push({job.id, "", "The AI is not running (no answer on 127.0.0.1:50007).", true});
@@ -106,7 +110,7 @@ void Run(const Job& job) {
         closesocket(s);
         return;
     }
-    g_activeSocket = s;
+    if (cancelable) g_activeSocket = s;
     std::string carry, frame;
     bool gotFinal = false;
     while (g_running && RecvFrame(s, carry, frame)) {
@@ -115,8 +119,12 @@ void Run(const Job& job) {
         Push({job.id, frame, "", final});
         if (final) { gotFinal = true; break; }
     }
-    g_activeSocket = INVALID_SOCKET;
+    if (cancelable) g_activeSocket = INVALID_SOCKET;
     closesocket(s);
+    if (!cancelable) {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_parallelIds.erase(job.id);
+    }
     if (!gotFinal) Push({job.id, "", job.id <= g_cancelledBelow.load() ? "" : "The AI connection closed before the reply finished.", true});
 }
 
@@ -131,7 +139,21 @@ void WorkerMain() {
             g_jobs.pop_front();
         }
         if (job.streaming && job.id <= g_cancelledBelow.load()) continue;
-        Run(job);
+        Run(job, true);
+    }
+}
+
+void SideMain() {
+    while (g_running) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(g_lock);
+            g_wake.wait(lk, [] { return !g_sideJobs.empty() || !g_running; });
+            if (!g_running) break;
+            job = std::move(g_sideJobs.front());
+            g_sideJobs.pop_front();
+        }
+        Run(job, false);
     }
 }
 
@@ -142,6 +164,9 @@ void IpcStart() {
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     g_worker = std::thread(WorkerMain);
+    // Detached: world-talk beside open mic must not share the joinable main worker, and a side request still
+    // finishing at quit must not run std::thread::~thread on a live thread (std::terminate / 0xC0000409).
+    std::thread(SideMain).detach();
 }
 
 void IpcStop() {
@@ -159,7 +184,18 @@ std::uint32_t IpcRequest(const std::string& payload) {
         std::lock_guard<std::mutex> lk(g_lock);
         g_jobs.push_back({id, payload, true, {}});
     }
-    g_wake.notify_one();
+    g_wake.notify_all();
+    return id;
+}
+
+std::uint32_t IpcRequestParallel(const std::string& payload) {
+    std::uint32_t id = g_nextId++;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_parallelIds.insert(id);
+        g_sideJobs.push_back({id, payload, true, {}});
+    }
+    g_wake.notify_all();
     return id;
 }
 
@@ -168,7 +204,7 @@ void IpcSend(const std::string& payload) {
         std::lock_guard<std::mutex> lk(g_lock);
         g_jobs.push_back({0, payload, false, {}});
     }
-    g_wake.notify_one();
+    g_wake.notify_all();
 }
 
 void IpcSendLatest(const std::string& tag, const std::string& payload) {
@@ -182,7 +218,7 @@ void IpcSendLatest(const std::string& tag, const std::string& payload) {
         }
         g_jobs.push_back({0, payload, false, tag});
     }
-    g_wake.notify_one();
+    g_wake.notify_all();
 }
 
 void IpcCancel() {
@@ -190,7 +226,11 @@ void IpcCancel() {
     SOCKET s = g_activeSocket.exchange(INVALID_SOCKET);
     if (s != INVALID_SOCKET) closesocket(s);
     std::lock_guard<std::mutex> lk(g_lock);
-    g_frames.clear();
+    std::deque<IpcFrame> keep;
+    for (IpcFrame& frame : g_frames) {
+        if (g_parallelIds.count(frame.requestId)) keep.push_back(std::move(frame));
+    }
+    g_frames.swap(keep);
 }
 
 int IpcAiReachable() { return g_reachable.load(); }

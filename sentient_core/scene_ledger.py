@@ -67,7 +67,8 @@ class SceneLedger:
         if not sep or not scene_key:
             return None
         try:
-            return scene_key, int(index)
+            i = int(index)
+            return (scene_key, i) if i >= 0 else None
         except ValueError:
             return None
 
@@ -98,7 +99,18 @@ class SceneLedger:
         with self._lock:
             scene = self._scenes.get(scene_key)
             if scene is not None:
-                scene.lines[int(index)] = dict(line)
+                i = int(index)
+                if i < 0:
+                    return
+                entry = dict(line)
+                key = entry.get("line_key")
+                if key and self._split(key) != (scene_key, i):
+                    self._log(f"[SCENE LEDGER] rejected foreign streamed line key for {scene_key}/{i}")
+                    return
+                if i in scene.lines and scene.lines[i] != entry:
+                    self._log(f"[SCENE LEDGER] conflicting streamed line {scene_key}/{i}; retaining original")
+                    return
+                scene.lines[i] = entry
                 scene.last_activity = self._clock()
 
     def finish(self, scene_key: str, lines: Iterable[dict], commit: Commit) -> None:
@@ -110,7 +122,27 @@ class SceneLedger:
             scene = self._scenes.get(scene_key)
             if scene is None:
                 return
-            scene.lines = {i: dict(line) for i, line in enumerate(lines or [])}
+            final = {}
+            conflicts = set()
+            for position, line in enumerate(lines or []):
+                entry = dict(line)
+                line_key = entry.get("line_key")
+                parsed = self._split(line_key) if line_key else (scene_key, position)
+                if parsed is None or parsed[0] != scene_key:
+                    self._log(f"[SCENE LEDGER] ignored invalid/foreign final line for {scene_key}")
+                    continue
+                i = parsed[1]
+                if i in final and final[i] != entry:
+                    conflicts.add(i)
+                final[i] = entry
+            # Already emitted text is the native receipt's reference. A later final
+            # list can be sparse, reordered or corrected; never relabel what was sent.
+            for i, entry in final.items():
+                if i in scene.lines:
+                    if scene.lines[i] != entry:
+                        self._log(f"[SCENE LEDGER] final differs from emitted {scene_key}/{i}; retaining original")
+                elif i not in conflicts:
+                    scene.lines[i] = entry
             scene.total = len(scene.lines)
             scene.commit = commit
             scene.last_activity = self._clock()
@@ -190,7 +222,7 @@ class SceneLedger:
         for key, scene in list(self._scenes.items()):
             if scene.total is None or scene.commit is None:
                 continue
-            accounted = all(i in scene.played or i in scene.unheard or i in scene.dropped for i in range(scene.total))
+            accounted = all(i in scene.played or i in scene.unheard or i in scene.dropped for i in scene.lines)
             cancelled_out = scene.cancelled_at is not None and now - max(scene.cancelled_at, scene.last_activity) >= self._grace
             timed_out = now - scene.last_activity >= self._settle
             if not (accounted or cancelled_out or timed_out):

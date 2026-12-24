@@ -1,0 +1,14 @@
+Sentient Vegas 2.1
+Fallout New Vegas 1.4.0.525 + xNVSE 6.x
+
+IMPORTANT: This release is qualified only for the stock base game and Sentient. The actual engine-selected load order must be exactly FalloutNV.esm followed by Sentient.esp. DLC, TTW, JIP LN, Johnny Guitar, other masters/plugins and other mod configurations are not supported by this release. Use an independent physical base-only installation/profile; do not change an existing TTW profile.
+
+- Direct dialogue uses exact game-grounded actor identity, health, local observation and inventory facts.
+- Player-led Auto conversations can use five eligible nearby actors, with exact keyed turn validation and safe scene ownership.
+- Listen and Bark use strict structured, keyed speaker/line validation. Invalid, duplicated or ungrounded replies fail closed; the configured free-only cloud route rejects paid-provider requests.
+- Native actor release restores the correct actor's AI package after the scene.
+- Existing v2.0 512x512 textured terrain detail and four original texture repeats are retained.
+- Installer preserves the release manifest and existing user settings/state.
+
+
+Qualification scope: representative live stock-game Auto with five NPCs produced 12/12 native playback acknowledgements from an actual free-provider response, and the representative three-actor Listen path also passed native review. Structured backend checks cover eligible Auto rosters of two to five. This is not proof of every possible scene, actor, model or mod configuration. The base-only restriction above remains mandatory.

@@ -1,0 +1,6 @@
+Sentient Vegas 2.1 source/build attestation
+
+The production x86 MSVC C++20 /MT native DLL SHA-256 is e03e9ba92a36034d4eb94774308346ef7ed7628abb0ac70b86f30f6835d80f0e.
+The corresponding source is src/FalloutNVAIChat. The native binary and original resource version were retained exactly for qualification. tools/sentient_port/build_sentient_esp.py reproduces Data/Sentient.esp byte-for-byte: dfb7dc8c4cf1633ba50dc0b59c5037e8c05e2a213114703f45e088543c57a355.
+The physical and actual selected native engine order is base-only FalloutNV.esm plus Sentient.esp. No DLC, TTW or other masters/plugins are supported by this release.
+The Nexus release builder accepts only the exact qualified DLL and an explicit source allowlist; no user data or QA files are shipped.

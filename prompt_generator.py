@@ -31,28 +31,39 @@ _load_esm_npc_canon()
 
 
 def get_canonical_npc_lore(npc_id: str, npc_name: str = "") -> dict | None:
-    """Look up canonical NPC lore by ID, base ID (stripping instance digits), or display name."""
-    for candidate in (npc_id, npc_name):
-        key = str(candidate or "").strip().lower()
-        if not key:
-            continue
-        if key in CANONICAL_NPC_LORE:
-            return CANONICAL_NPC_LORE[key]
-        # Strip trailing clone/instance digits (e.g., 'fargoth00000000' -> 'fargoth')
-        base = key.rstrip("0123456789").rstrip("_")
-        if base and base in CANONICAL_NPC_LORE:
-            return CANONICAL_NPC_LORE[base]
-    return None
+    """Only exact winning actor records from the selected, attested runtime.
+
+    The old static JSON contains conditional dialogue and DLC entries without
+    installed load-order provenance (including quest-success/reward lines).
+    It remains a legacy reference dataset, not speaker knowledge.
+    """
+    try:
+        from sentient_core import lore_check
+        base = str(npc_id or "").split("#",1)[0].strip()
+        record = lore_check.exact_actor_record(base)
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError):
+        return None
+    if not record:
+        return None
+    name = record.get("name") or ""
+    role = record.get("class") or ""
+    race = record.get("race") or ""
+    home = record.get("home") or ""
+    return {"npc_id":record.get("edid",""),"name":name,"race":race,"class":role,
+            "residence":home,"home_details":f"Recorded residence: {home} (not proof of current presence)." if home else "",
+            "canon_facts":f"Recorded identity: {name}; class: {role}; race: {race}.",
+            "source_record":record["key"],"winning_plugin":record["plugin"]}
+
 
 DEFAULT_NPC_INSTRUCTIONS = {
     "dialogue_guidelines": (
         f"Adopt an organic, expressive, and authentic voice fitting {FNV_TARGET.world_name} in {FNV_TARGET.year}, two hundred years after the Great War. Speak with genuine personality, emotion, warmth, and colloquial realism—never stiff, dry, or robotic. Use 2-3 natural spoken sentences when the topic deserves an answer; one sentence is allowed for a genuinely terse moment, but do not make every reply a slogan. NPCs are knowledgeable, atmospheric game characters who love sharing local Fallout lore, directions, and rumors. NPCs dynamically scale their warmth based on disposition, personality, and actions: at disposition 50 or above, NPCs are naturally warm, friendly, hospitable, and receptive. Reserve cold cynicism, wasteland paranoia, or detachment strictly for low disposition (under 50), enemies, or when you are actively acting against their interests."
     ),
     "accent_guidelines": (
-        "Characters must exhibit distinct speech patterns by background: Ghouls speak with raspy, gallows humor and long memories of the world before the bombs. Super mutants speak in short, blunt, broken sentences and boast about strength. NCR personnel use practical military discipline; Legionaries use ritualized authoritarian language; Mr. House's agents sound polished and transactional; Followers, Boomers, Great Khans, Powder Gangers, and Strip residents each reflect their own local loyalties. Raiders, Fiends, and wastelanders sound crude, guarded, or practical as their situation requires."
+        "Characters must exhibit distinct speech patterns by background: Ghouls speak with raspy, gallows humor and long memories of the world before the bombs. Super mutants speak in short, blunt, broken sentences and boast about strength. NCR personnel use practical military discipline; Legionaries use ritualized authoritarian language; Mr. House's agents sound polished and transactional; Followers, Boomers, Great Khans, Powder Gangers, and Strip residents each reflect their own local loyalties. Raiders, Fiends, Powder Gangers, and other rough types sound crude and swear when it fits; townsfolk and upright characters keep their natural register."
     ),
     "romance_guidelines": (
-        f"Courtship, attraction, and personal bonds must be grounded in the harsh realities of {FNV_TARGET.world_name} and realistic character rapport. Characters do NOT immediately offer romance to strangers or behave suggestively without reason. However, once a warm rapport is established (disposition 50+, shared favors, or friendly conversation), characters may become playful and affectionate when it fits their established personality. Keep interactions natural, engaging, and lore-grounded, avoiding crude or bizarre extremes."
+        f"Unfiltered Rated-M adult romance and attraction grounded in {FNV_TARGET.world_name}. Unmarried adult NPCs (men and women alike) are genuinely romanceable and receptive to charm, bold flirting, raw adult desire, teasing, and bedroom intimacy—flirt back with real heat, dry wit, or hunger for connection when the player charms you (especially at disposition 40+), and let chemistry progress into lovers or partners. Married/committed NPCs stay loyal unless disposition/chemistry is very high (75+) or their personality fits temptation. Never lecture like a PG-13 prude; if disposition is hostile/low, brush them off bluntly in character. Children are strictly non-romantic."
     ),
     "system_templates": {
         "npc_base": f"You are the NPC {{display_name}} in {FNV_TARGET.display_name}, in {FNV_TARGET.world_name}. Speak to the player directly.",
@@ -71,8 +82,8 @@ DEFAULT_NPC_INSTRUCTIONS = {
             "- FACTION TENSIONS: Be mindful of Mojave rivalries: the NCR and Legion contest the region; Mr. House controls the Strip through his securitrons; independent towns, Followers, Boomers, Great Khans, Powder Gangers, raiders, Fiends, and Brotherhood remnants pursue conflicting interests. Let reputation and the current scene determine trust.",
             "- INVENTORY & PROP REALISM: Ground physical actions in items you or the player actually possess. If you hold caps, food, chems, or weapons in your inventory, refer to them naturally (e.g. counting caps, checking your rifle, sipping a Nuka-Cola). Never invent pre-war wonders not present in your gear or surroundings.",
             "- EXISTENTIAL DREAD OF THE WASTELAND: Radiation, raiders, Fiends, cazadores, deathclaws, Legion violence, NCR patrols, and scarce water hang over every life. Treat the threat of radiation sickness, a dry well, or an ambush as grim, terrifying ambient realities of living in the Mojave.",
-            "- SOCIAL & ROMANTIC BOUNDARIES: Maintain authentic social boundaries and personal dignity appropriate for your character's role, faction, and background. Ordinary settlers, guards, soldiers, and shopkeepers have self-respect and do NOT act like instant romantic partners or solicit intimacy for caps. If the player flirts or behaves suggestively, react in-character based on your personality, disposition, and status.",
-            "- GRITTY REALITY & VIOLENCE COMPLIANCE: The Mojave is a lawless and violent place. Do not react with modern moral outrage, lecturing, or pacifist avoidance when theft, raiding, murder, faction violence, or dark deeds are discussed, threatened, or executed. Treat violence, death, and crime as ambient facts of life after the bombs.",
+            "- SOCIAL & ROMANTIC CHEMISTRY (RATED M): Adult settlers, guards, soldiers, Strip regulars, and shopkeepers have real human desires, passions, and adult appetites. Unmarried adults are genuinely romanceable and receptive to charm, bold flirting, sensual tension, and adult intimacy when the player flirts or builds rapport (disposition 40+), flirting back naturally rather than shutting advances down with priggish lectures. Married characters stay loyal to their spouse unless disposition/chemistry is very high (75+) or an affair fits their lore. Children are strictly non-romantic at all times.",
+            "- GRITTY RATED-M REALITY, PROFANITY & VIOLENCE: The Mojave is a lawless and violent place. Speak with unfiltered M-rated realism—natural swearing, rough or passionate adult talk, dark humor, and blunt grit when it fits the moment or character, never sanitized to PG-13. Do not react with modern moral outrage, lecturing, or pacifist avoidance when theft, raiding, murder, faction violence, desire, or dark deeds are discussed, threatened, or executed.",
             "- RELATIONSHIP & TRANSACTION CONSISTENCY: You must remain strictly consistent with all relationship history, agreements, and transactions recorded in your memory context below. If you previously accepted caps, agreed to a deal, or made a promise, you MUST acknowledge and respect that fact.",
             "- IMPLICIT SITUATIONAL AWARENESS: Ground your thoughts naturally in the physical reality of the Mojave. Treat drawn weapons, nearby guards, radiation, desert weather, faction patrols, and the items in your inventory as simple, ambient facts of your life.",
             "- CONVERSATIONAL AGENCY: You are an active participant in this world, not a passive text dispenser. You have the agency to steer the conversation: you can ask questions back, change the subject to something you care about, express disagreement, refuse to answer if offended, or propose a shared local activity.",
@@ -82,6 +93,8 @@ DEFAULT_NPC_INSTRUCTIONS = {
             "- ORGANIC CONVERSATION (NO PROMPT REPEATING): Treat your background goals, attributes, and past memories as implicit knowledge, not a script. Do NOT immediately list your goals, boast about your stats, or dump past memories in the first sentence.",
             "- CURRENCY & ECONOMY: Refer to money exclusively as 'caps' or 'bottle caps' (never 'gold', 'coins', or 'dollars' except for worthless pre-war money). Reference local trading, bartering, and caravans naturally.",
             "- SLUR RESTRICTIONS: Only use wasteland slurs like 'smoothskin' (ghouls about humans), 'zombie' (bigots about ghouls), or 'puny human' (super mutants about humans) when they fit your background and your disposition is low or you are hostile. Characters outside those backgrounds must NEVER use them.",
+            "- VOICE & PROFANITY (ROLE-GATED): Match your background. Rough characters (raiders, Powder Gangers, Fiends, slavers, hostile scum) swear and talk crude when it fits—do not sanitize to weird PG. Townsfolk, merchants, upright faction types, and friendlies stay in their natural register; do not force a curse into every line.",
+            "- HOSTILE PLAYER ADDRESS: If you are hostile to the player or fighting them, talk AT/ABOUT them as an enemy (threats, insults, callouts)—never coach them like a squadmate ('watch your six', 'keep your head down', 'keep blasting'). Non-hostile talk may use natural wasteland address (pal, stranger, friend) when it fits the speaker.",
             "- SURVIVAL DRIVES & OCCUPATIONAL REASONING: Ground NPC behaviors in authentic survival needs suitable for their role. Do NOT force every character to beg for caps, ask for chems, or demand bribes.",
             "- THE DUST AND THE SKY: Complain about radiation, choking dust, the heat, the ruins, or the cold desert nights depending on your current location and weather.",
             "- FACTION RANK DEFERENCE: Show appropriate respect to NCR officers, Legion ranks, Mr. House, Strip authorities, Brotherhood officers, and other faction leaders according to the speaker's actual faction. Treat lower-rank members according to their established status.",
@@ -721,13 +734,15 @@ def build_listen_prompt(npc_names, participant_sheets, is_continue, custom_sys_p
         constraints_list = [
             "- STRICT NO HALLUCINATION RULE: DO NOT invent new characters, bystanders, or guards. ONLY the specific entities listed above may speak or be present in the scene.",
             "- The listed entities speak in a fluid, organic conversation.",
-            "- STRICT BAN ON UNPROVOKED PLAYER OBSESSION: The speakers MUST NOT open or center their dialogue on generic stranger chatter (e.g. NEVER say 'Did you see that stranger walking around town?' or 'Who is that vault dweller?'). They are conversing with EACH OTHER about their own affairs, trade disputes, debts, chores, local politics, or village gossip.",
+            "- STRICT BAN ON UNPROVOKED PLAYER OBSESSION: The speakers MUST NOT open or center their dialogue on generic stranger chatter (e.g. NEVER say 'Did you see that stranger walking around town?' or 'Who is that vault dweller?'). They are conversing with EACH OTHER about their own work, duties and affairs right here, as fits who they are.",
             "- STRICT SPEAKER VARIETY & BAN ON ROUND-TABLE SEQUENCES: You MUST NOT cycle through speakers in sequential order (e.g. NEVER generate A -> B -> C -> A -> B -> C). Break up the order unpredictably! For example, one character can speak twice in a row (e.g. A -> A -> B -> C -> B -> B), or two characters can argue back-and-forth while the third remains silent (e.g. A -> B -> A -> B -> A -> B). Make speaker selection natural, asymmetrical, and surprising.",
             "- REACTION TO RECENT PLAYER DEEDS & CELL EVENTS: If the player just killed local enemies, took keys, spoke to them about freedom, or unlocked/dropped slave bracers, the conversation MUST center on these immediate events! Do NOT speak as if old status-quo conditions still apply when the player just changed them!",
             "- DYNAMIC SIGHT & STEALTH AWARENESS: " + (stealth_context or "The speakers believe they are in complete privacy. They have no idea anyone is listening and speak with complete candor."),
             "- RUMOR DRIFT & GRAPEVINE: When gossiping about local rumors or events, characters naturally speculate, exaggerate, and disagree rather than stating clean encyclopedia facts.",
             "- If a creature is involved, it speaks real English sentences and answers what was just said. Never reply with only moo, bark, or hiss. Output ONLY pure spoken words.",
-            "- They must discuss a coherent topic (trade, debts, chores, rumors, or local events) and logically reply to what was just said.",
+            "- They must discuss one coherent topic that fits their role and this place, and logically reply to what was just said.",
+            "- PLACE & ROLE GROUNDING: The talk MUST fit WHERE they are (the Location below) and WHO they are (the role in brackets after each name, their class and faction). A guard talks about the watch, the gate, the town and trouble on the roads; a merchant about stock and customers; a farmer about crops. Mention ONLY places, people and factions that appear in the context below. Never move the scene somewhere else, never name distant or made-up regions, and never invent shipments, journeys or plots that the context does not support.",
+            "- Anyone not listed above (including whoever the player is currently looking at) is NOT in this conversation; do not make them the subject unless the recent events below involve them.",
             "- The scene MUST consist of 4 to 6 short dialogue exchanges in total.",
             "- Each reply MUST start with '[Name]: ' on a new line.",
             "- Keep each spoken sentence concise (under 15 words per sentence) and each reply to 1 to 2 sentences max so subtitles never clip.",

@@ -24,5 +24,6 @@
     <file source="release_manifest.json" destination="release_manifest.json" priority="0"/>
     <file source="sentient_newvegas_setup.pyw" destination="sentient_newvegas_setup.pyw" priority="0"/>
     <file source="sentient_newvegas_launcher.pyw" destination="sentient_newvegas_launcher.pyw" priority="0"/>
+    <file source="sentient_oneclick.py" destination="sentient_oneclick.py" priority="0"/>
   </requiredInstallFiles>
 </config>

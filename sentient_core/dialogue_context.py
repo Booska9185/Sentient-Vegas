@@ -74,6 +74,21 @@ def _npc_mind_turn(speaker, observation, turn):
     return ["### What you know that bears on this (use only what fits; you may be unsure)"] + facts if facts else []
 # --- end npc-engine ---
 
+# --- world-engine: Sentient World Engine hook (stamped by "Sentient World Engine/stamp_world.py") ---
+
+def _world_mind(speaker, observation):
+    """World Engine: what is on this NPC's mind in the living world (stamped by stamp_world.py)."""
+    from sentient_core import world_adapter as _world
+    if speaker.is_creature or not speaker.name:
+        return []
+    target = observation.get("target") if isinstance(observation.get("target"), dict) else {}
+    try:
+        return _world.mind_block_active({**target, "name": speaker.name, "id": speaker.npc_id})
+    except Exception as exc:
+        _world.we.log_error(f"'on your mind' for {speaker.name}", exc)
+        return []
+# --- end world-engine ---
+
 CORE = "core"
 
 # Per-section limits, in characters or entries, so one long record can't crowd out the rest.
@@ -187,10 +202,11 @@ def _words(pattern: str) -> "re.Pattern[str]":
 
 
 _PLACES = (
-    r"megaton|rivet city|tenpenny\w*|underworld|citadel|pentagon|paradise falls|canterbury\w*|arefu|"
-    r"big town|little lamplight|minefield|springvale|grayditch|girdershade|evergreen mills|oasis|"
-    r"vault \d+|galaxy news|gnr|the mall|georgetown|anacostia|dupont|the pitt|point lookout|anchorage|"
-    r"adams air force|raven rock|jefferson memorial|lincoln memorial|washington monument"
+    r"goodsprings|primm|novac|freeside|the strip|westside|north vegas|hoover dam|boulder city|"
+    r"camp mccarran|mccarran|camp golf|camp forlorn hope|mojave outpost|nipton|searchlight|"
+    r"cottonwood cove|the fort|jacobstown|red rock|black mountain|hidden valley|nelson|"
+    r"lucky 38|gomorrah|tops|ultra-?luxe|vault 21|atomic wrangler|old mormon fort|"
+    r"sierra madre|zion|big mt|the divide|hopeville|lonesome road|vault \d+"
 )
 
 # Words in the conversation that make a situation group relevant.
@@ -202,9 +218,10 @@ GROUP_WORDS: Dict[str, "re.Pattern[str]"] = {
         r"here you go|accept\w*|declin\w*|refus\w*"
     ),
     "romance": _words(
-        r"love[sdr]?|lovely|loving|kiss\w*|marr\w*|wedding|beautiful|pretty|handsome|cute|gorgeous|darling|"
+        r"love[sdr]?|lovely|loving|lover\w*|kiss\w*|marr\w*|wedding|beautiful|pretty|handsome|cute|gorgeous|darling|"
         r"sweetheart|romanc\w*|romantic\w*|flirt\w*|desire\w*|attract\w*|embrac\w*|hug\w*|wife|husband|"
-        r"courtship|court me|seduc\w*"
+        r"courtship|court me|seduc\w*|sexy|sex|hot|bed|bedroom|sleep with|night together|company|lonely|"
+        r"single|taken|touch\w*|lust\w*|passion\w*|intima\w*|affair\w*|charm\w*|babe"
     ),
     "travel": _words(
         r"travel\w*|journey\w*|roads?|routes?|highways?|caravans?|metro|tunnels?|vertibird\w*|"
@@ -255,9 +272,9 @@ FACTION_GROUPS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("brotherhood", "outcast", "enclave"), "factions"),
 )
 ASH_PLACES = (
-    "glow", "radiation", "crater", "dc ruins", "downtown", "the mall", "vault 87", "irradiated",
-    "point lookout", "the pitt", "olney", "dunwich",
-    "black mountain", "vault 34", "camp searchlight", "the divide", "sierra madre",
+    "glow", "radiation", "crater", "irradiated",
+    "black mountain", "vault 34", "camp searchlight", "searchlight",
+    "the divide", "hopeville", "sierra madre", "big mt",
 )
 
 # Outdoor sensory grounding by region, matched on the cell name.
@@ -268,8 +285,9 @@ AMBIENCE: Tuple[Tuple[Tuple[str, ...], str], ...] = (
      "Primm: a dead roller coaster over a sun-bleached casino town, NCR troopers on edge, and convicts somewhere out in the scrub."),
     (("novac", "dino dee-lite"),
      "Novac: a quiet motel town under a giant green dinosaur, heat shimmer on the highway and a sniper's rifle on the roof."),
-    (("freeside", "atomic wrangler", "old mormon fort", "westside", "north vegas"),
-     "Freeside: crumbling casinos, junkies and thugs, the King's men on the corner and the Strip's walls looming overhead."),
+    (("freeside", "atomic wrangler", "old mormon fort", "westside", "north vegas", "the kings"),
+     "Freeside: crumbling casinos, junkies on the curb, pompadours and leather jackets on the King's men, "
+     "a jukebox spilling Elvis from an open door, and the Strip's walls looming overhead."),
     (("the strip", "lucky 38", "gomorrah", "tops", "ultra-luxe", "vault 21"),
      "The Strip: neon over clean streets, Securitrons rolling past, slot machines chiming and money changing hands."),
     (("hoover dam", "camp mccarran", "mccarran", "boulder city", "camp golf", "camp forlorn hope", "mojave outpost", "searchlight"),
@@ -286,18 +304,6 @@ AMBIENCE: Tuple[Tuple[Tuple[str, ...], str], ...] = (
      "Big MT: a crater full of humming pre-war labs, crackling force fields and the faint chatter of robots."),
     (("the divide", "hopeville", "lonesome road"),
      "The Divide: shattered highways and nuked ruins, howling storms of dust and the drone of marked men."),
-    (("megaton",),
-     "Megaton: clanking scrap-metal walls, the hum of the bomb's crater, smell of rust, cooking brahmin and leaking water pipes."),
-    (("rivet city", "potomac", "anacostia", "jefferson"),
-     "Potomac waterfront: brackish river wind, gulls and mirelurk shells on the mud, creak of the beached carrier's hull."),
-    (("tenpenny",),
-     "Tenpenny Tower: polished brass and clean carpet against a dusty wasteland horizon, a guarded gate and haughty murmurs."),
-    (("underworld", "museum", "the mall", "georgetown", "dupont", "downtown", "galaxy news"),
-     "DC ruins: collapsed concrete, burned-out cars, super mutant war cries echoing between shattered buildings, choking dust."),
-    (("the pitt", "pittsburgh"),
-     "The Pitt: toxic yellow haze, molten steel glow, clanging mills, slave chatter and raider threats."),
-    (("point lookout",),
-     "Point Lookout: muggy swamp air, mosquitoes, rotting boardwalks, salt marsh stink and fog off the ocean."),
 )
 
 # Player renown by reputation; used only when the game reports reputation.
@@ -671,9 +677,10 @@ def situation_groups(
         groups.add("greeting")
     remembered = " ".join([str(memory.get("long_term_summary") or ""), *map(str, memory.get("intermediate_chunks") or [])])
     disposition = _int(target.get("disposition"))
-    if GROUP_WORDS["romance"].search(remembered) or (
-        _key(target.get("gender")) == "female" and history and (disposition is None or disposition >= 50)
-    ):
+    is_child = "child" in " ".join([_key(target.get("race")), _key(target.get("class")), _key((speaker.canon or {}).get("race"))])
+    if is_child:
+        groups.discard("romance")
+    elif GROUP_WORDS["romance"].search(remembered) or (disposition is None or disposition >= 40):
         groups.add("romance")
     return groups
 
@@ -837,6 +844,179 @@ def _scene(observation: Mapping[str, Any]) -> List[str]:
         dead = [person["name"] for person in people if person["dead"]][: LIMITS["dead"]]
         if dead:
             lines.append("- Dead bodies here: " + ", ".join(dead) + ".")
+    lines += supplied_object_lines(
+        observation.get("nearby_entities"),
+        (observation.get("extensions") or {}).get("nearby_objects") if isinstance(observation.get("extensions"), Mapping) else None,
+    )
+    return lines
+
+
+_ACTOR_KINDS = {"npc", "creature", "player", "actor"}
+_COMPANION_WORD = re.compile(r"\b(companion|follower|teammate|hireling)\b", re.IGNORECASE)
+_NOT_COMPANION = re.compile(r"potential|former|dismissed|hasbeen", re.IGNORECASE)
+_TRUTH_RE = re.compile(
+    r"\b(completed|quest complete|visited|arrived at|entered|traveled to|travelled to)\b",
+    re.IGNORECASE,
+)
+
+
+def companion_role(*parts: Any) -> bool:
+    """True for an actual companion, not a 'potential companion' faction label."""
+    blob = " ".join(str(part or "") for part in parts)
+    return bool(_COMPANION_WORD.search(blob)) and not _NOT_COMPANION.search(blob)
+
+
+def supplied_object_lines(entities: Any = None, extra: Any = None) -> List[str]:
+    """Objects only when telemetry lists them. An empty/sparse list is not permission to invent any."""
+    found: List[str] = []
+    seen: Set[str] = set()
+    sources: List[Any] = []
+    for batch in (entities, extra):
+        if isinstance(batch, (list, tuple)):
+            sources.extend(batch)
+    for entity in sources:
+        if not isinstance(entity, Mapping):
+            continue
+        kind = str(entity.get("kind") or entity.get("type") or "").strip().lower()
+        if not kind or kind in _ACTOR_KINDS or "npc" in kind or "creature" in kind:
+            continue
+        name = str(entity.get("name") or "").strip()
+        # Skip unnamed furniture/statics ("structure") — they tempt the model to invent notes on counters.
+        if not name or name.casefold() in ("structure", "furniture", "static", "unknown", "none"):
+            continue
+        if kind in ("structure", "furniture", "static", "light", "activator") and name.casefold() == kind:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        bit = f"{name} ({kind})" if kind else name
+        distance = entity.get("distance")
+        if isinstance(distance, (int, float)):
+            bit += f", about {int(distance)} units away"
+        found.append(bit)
+        if len(found) >= 8:
+            break
+    try:
+        from . import gameplay as _gameplay
+        return list(_gameplay.prop_grounding_lines(found))
+    except Exception:
+        # Soft fallback if gameplay import fails — still refuse invented props.
+        if not found:
+            return [
+                "- Allowed props: (none)",
+                "- EMPTY PROP LOCK: Do not invent named props, furniture, notes, holotapes, bottles, or clutter. "
+                "Prefer people, combat, weather, and work only.",
+            ]
+        return [
+            "- Allowed props: " + "; ".join(found),
+            "- PROP LOCK: Name a physical prop only if it appears in Allowed props. Do not invent telemetry.",
+        ]
+
+
+def recorded_truth_lines(action_log: Mapping[str, Any] | None, quest_log: Mapping[str, Any] | None) -> List[str]:
+    """Recorded completions and visits. A matching player claim is true, not a lie."""
+    facts: List[str] = []
+
+    def take(text: Any, *, require_marker: bool) -> None:
+        cleaned = " ".join(str(text or "").split())
+        if not cleaned:
+            return
+        if require_marker and not _TRUTH_RE.search(cleaned):
+            return
+        facts.append(cleaned)
+
+    if isinstance(quest_log, Mapping):
+        for chunk in quest_log.get("intermediate_chunks") or []:
+            take(chunk, require_marker=True)
+        for entry in quest_log.get("short_term") or []:
+            if isinstance(entry, str) and entry.startswith("Journal:"):
+                take(entry[8:], require_marker=True)
+        take(quest_log.get("long_term_summary"), require_marker=True)
+    if isinstance(action_log, Mapping):
+        for entry in action_log.get("short_term") or []:
+            take(entry, require_marker=True)
+        take(action_log.get("long_term_summary"), require_marker=True)
+    kept = _unique(facts)[-6:]
+    if not kept:
+        return []
+    return [
+        "### Recorded campaign facts (these are true)",
+        "- If the player claims a completed quest or a visit that matches a record below, accept it. "
+        "Do not call that claim a lie, a boast, or something that did not happen.",
+        "- A claim with no matching record may be doubted in character. Do not invent a record to support it.",
+        *[f"- {_clip(fact, 220)}" for fact in kept],
+    ]
+
+
+def spoken_line_parts(text: str, limit: int = 1) -> List[str]:
+    """Split model speech into actual speaker lines. [NO_BARK] yields nothing."""
+    raw = str(text or "").strip()
+    if not raw or re.fullmatch(r"\[?\s*NO_BARK\s*\]?", raw, flags=re.IGNORECASE):
+        return []
+    chunks = [line.strip() for line in re.split(r"[\r\n]+", raw) if line.strip()]
+    if len(chunks) < 2:
+        chunks = [part.strip() for part in re.split(r"(?<=[.!?])\s+", chunks[0] if chunks else raw) if part.strip()]
+    if len(chunks) < 2 and limit > 1 and chunks and chunks[0].count(",") >= 1:
+        left, right = chunks[0].rsplit(",", 1)
+        if len(left.split()) >= 4 and len(right.split()) >= 3:
+            chunks = [left.strip().rstrip(".") + ".", right.strip()]
+    out: List[str] = []
+    for chunk in chunks:
+        chunk = re.sub(r"^[A-Za-z][\w' .\-]{0,40}:\s+", "", chunk).strip().strip('"').strip()
+        if not chunk or re.fullmatch(r"\[?\s*NO_BARK\s*\]?", chunk, flags=re.IGNORECASE):
+            continue
+        out.append(chunk)
+        if len(out) >= max(1, limit):
+            break
+    return out
+
+
+def _role_blob(entity: Mapping[str, Any] | None) -> str:
+    if not isinstance(entity, Mapping):
+        return ""
+    parts = [str(entity.get(key) or "") for key in ("name", "class", "faction", "residence", "home")]
+    factions = entity.get("factions") or []
+    if isinstance(factions, list):
+        for faction in factions:
+            if isinstance(faction, Mapping):
+                parts.append(str(faction.get("name") or ""))
+                parts.append(str(faction.get("id") or faction.get("editor_id") or ""))
+            else:
+                parts.append(str(faction))
+    return " ".join(parts)
+
+
+def _may_use_local_lore(observation: Mapping[str, Any], memory: Mapping[str, Any] | None) -> bool:
+    """Companions do not inherit hidden knowledge of a place their memory does not name."""
+    target = observation.get("target") or {}
+    if not companion_role(_role_blob(target if isinstance(target, Mapping) else None)):
+        return True
+    cell = _cell(observation).strip().lower()
+    if not cell:
+        return True
+    remembered = " ".join(_memory_lines(memory or {})).lower()
+    return cell in remembered
+
+
+def _grounding_lines(observation: Mapping[str, Any], memory: Mapping[str, Any] | None) -> List[str]:
+    lines = [
+        "### What you can actually know",
+        "- The writer may have broader setting knowledge; it is not your knowledge. Do not claim a private quest, hidden event, other person's memory or identity merely because it is named. If the player reports something you did not witness, treat it as their report, not your own memory.",
+        "- Use your line of sight, what you can hear, your own memories, and what the player has told you in this conversation. "
+        "Do not claim to see people or objects that this scene does not list.",
+    ]
+    if not _may_use_local_lore(observation, memory):
+        cell = _cell(observation) or "this place"
+        lines.append(
+            f"- You are traveling with the player and have no recorded familiarity with {cell}. "
+            "Do not describe its people, rooms, containers, or secrets as if you live here."
+        )
+    else:
+        lines.append(
+            "- If you have no recorded familiarity with this place, do not invent its hidden layout or local secrets. "
+            "Companions know a place only from memories that name it or from what is in front of them now."
+        )
     return lines
 
 
@@ -957,6 +1137,10 @@ def start_context(
     dm_direction: str = "",
 ) -> DialogueContext:
     """The fixed system prompt for a new conversation."""
+    # Legacy campaign logs are untyped global strings: no witness/recipient
+    # identity is attached. Only conversation memory and live actor facts are
+    # safe for the speaker. The narrator may still consume the full logs.
+    action_log, quest_log = {}, {}
     target = observation.get("target") or {}
     groups = situation_groups(speaker, observation, memory, turn)
     trade = "trade" in groups
@@ -997,13 +1181,18 @@ def start_context(
     if remembered:
         out += ["", "## What you remember"] + remembered
     out += ["", "## Where you are"] + _scene(observation) + _happenings(action_log, quest_log, speaker.name)
+    out += ["", *_grounding_lines(observation, memory)]
+    truth = recorded_truth_lines(action_log, quest_log)
+    if truth:
+        out += ["", *truth]
     situation = _rule_blocks(library, groups)
     if trade:
         situation += _inventory_blocks(observation)
     if situation:
         out += ["", "## Also for this conversation"] + situation
     return DialogueContext(
-        system_prompt="\n".join(_npc_mind_shape(out, speaker, observation, memory, action_log)).strip(),  # npc-engine
+        system_prompt="\n".join(_npc_mind_shape(out, speaker, observation, memory, action_log)
+                                + _world_mind(speaker, observation)).strip(),  # npc-engine + world-engine
         groups=groups, facts=_facts(observation, action_log, speaker.name)
     )
 
@@ -1019,6 +1208,8 @@ def continue_context(
 ) -> List[str]:
     """Lines for this turn's message: rules that just became relevant and what changed since
     the last turn. Records them in ``context`` so nothing is told twice."""
+    # Do not introduce unverified world-wide history on a continuation.
+    action_log = {}
     groups = situation_groups(speaker, observation, memory, turn)
     new_groups = groups - context.groups
     lines = _rule_blocks(rule_library(configs), new_groups) if new_groups and not speaker.is_creature else []
@@ -1026,6 +1217,11 @@ def continue_context(
         lines += _inventory_blocks(observation)
     facts = _facts(observation, action_log, speaker.name)
     lines += _changes(context.facts, facts, items="trade" in context.groups)
+    if recorded_truth_lines(action_log, {}):
+        lines.append(
+            "- If the player claims a completed quest or a visit that matches the recorded campaign facts in your briefing, "
+            "that claim is true. Do not treat it as a lie."
+        )
     lines += _npc_mind_turn(speaker, observation, turn)  # npc-engine: facts for what was just asked
     context.groups |= groups
     context.facts = facts
@@ -1090,7 +1286,34 @@ SCENE_DESC_LIMITS: Dict[str, int] = {
     "journal_chars": 220,
 }
 
+# Pair/overhear length. Match FO3: shorter first scenes so TTS reaches the game sooner.
 LISTEN_GROUP_LINE_COUNT = 6
+LISTEN_FIRST_SCENE_LINE_COUNT = 6
+COMBAT_LINE_COUNT = 3
+SOLO_BARK_LINE_COUNT = 3
+
+COMBAT_PAIR_RULES: Tuple[str, ...] = (
+    "You write a two-line exchange between people who are fighting in the Mojave Wasteland "
+    "(Fallout: New Vegas). They keep fighting while they speak.",
+    "- Format: Output EXACTLY 2 spoken lines in the format 'Speaker Name: spoken line'. "
+    "One line from each of two different listed speakers. No third line and no second line from the same speaker.",
+    "- Each line is one short sentence under 20 words. Awkward is acceptable. Do not stop the fight or give orders to the combat AI.",
+    "- Pure speech only: No stage directions, no *actions*, no [TAGS], and no narrator.",
+    "- Strict grounding: Use only listed people, live telemetry, each speaker's memories, and recorded campaign facts. "
+    "Never invent objects, mines, traps, or a place this speaker has no recorded familiarity with.",
+    "- Creatures and robots speak real English sentences, not only growls.",
+)
+
+COMBAT_SOLO_RULES: Tuple[str, ...] = (
+    "You write two consecutive spoken lines from one person who is fighting in the Mojave Wasteland "
+    "(Fallout: New Vegas). They keep fighting while they speak.",
+    "- Format: Output EXACTLY 2 spoken lines in the format 'Speaker Name: spoken line'. Both lines are from the listed speaker.",
+    "- Each line is one short sentence under 20 words. Do not join them into one long bark.",
+    "- Pure speech only: No stage directions, no *actions*, no [TAGS], and no narrator.",
+    "- Strict grounding: Use only live telemetry, this speaker's memories, and recorded campaign facts. "
+    "Never invent objects, mines, traps, or hidden knowledge of a place they do not know.",
+    "- Creatures and robots speak real English sentences, not only growls.",
+)
 
 LISTEN_MULTI_RULES: Tuple[str, ...] = (
     "You write a short overheard conversation between residents of the Mojave Wasteland "
@@ -1105,6 +1328,9 @@ LISTEN_MULTI_RULES: Tuple[str, ...] = (
     "- Strict grounding: ONLY the listed participants are present and allowed to speak. Never invent "
     "bystanders, guards, or unlisted objects. Talk about this place, their work, caps, food, water, "
     "or someone who is listed. Do not invent gangs, heists, shipments, tunnels, or conspiracies.",
+    "- Props & clutter: Obey Allowed props / EMPTY PROP LOCK / SPARSE PROP LOCK below. Mention a physical "
+    "item ONLY if it is listed under Allowed props. If Allowed props is (none), invent none — speak about "
+    "people, combat, weather, work, or feelings instead. Quests never place clutter in the room.",
     "- Who speaks is your call as the scene's director, never a turn order: not everyone has to talk. One person "
     "can carry it and speak two or three times (twice in a row is fine), another answers once, and someone may "
     "only listen and say nothing. Never go round the circle in turns (A -> B -> C -> A -> B -> C).",
@@ -1130,6 +1356,8 @@ LISTEN_SOLO_RULES: Tuple[str, ...] = (
     "- Expressive delivery: Put genuine mood into spoken phrasing, contractions, and expressive punctuation "
     "('!', '?', '...', commas) so the voice sounds alive and felt rather than flat.",
     "- Strict grounding: The speaker is alone. Never invent bystanders, guards, gangs, shipments, or conspiracies.",
+    "- Props & clutter: Obey Allowed props / EMPTY PROP LOCK / SPARSE PROP LOCK below. Name a physical "
+    "item only if it is listed under Allowed props; if (none), invent none and prefer weather, work, or feelings.",
     "- Stay rooted in the speaker's race, class, faction, daily work, or immediate events—never generic stranger chatter.",
     "- Creatures: If the speaker is a creature, robot, feral ghoul, or super mutant, it speaks real "
     "English sentences. Never answer with only moo, bark, hiss, or growl.",
@@ -1216,11 +1444,7 @@ def _mod_directions(
 
 
 def player_identity_line(player: Mapping[str, Any] | None) -> str:
-    """Who the player character is, so a line that names them never guesses their sex.
-
-    2026-12-07: two NPCs overheard in Primm called the player, Booska, "that woman"; Booska is a man. The scene prompt
-    carried the player's deeds by name but never said who the player is.
-    """
+    """Historical private example omitted from QA package."""
     if not isinstance(player, Mapping):
         return ""
     name = str(player.get("name") or "").strip()
@@ -1230,6 +1454,431 @@ def player_identity_line(player: Mapping[str, Any] | None) -> str:
     if gender == "male":
         return f"{name} is the player character, a man: anyone who mentions {name} says he/him, never she/her."
     return f"{name} is the player character, a woman: anyone who mentions {name} says she/her, never he/him."
+
+
+def live_equipped_weapon(actor: Mapping[str, Any] | None) -> dict[str, str]:
+    """Read only live equipped-weapon fields from player/target IPC. Never invents a weapon."""
+    if not isinstance(actor, Mapping):
+        return {}
+    name = str(actor.get("equipped_weapon") or "").strip()
+    wid = str(actor.get("equipped_weapon_id") or "").strip()
+    wtype = str(actor.get("equipped_weapon_type") or "").strip()
+    if not name:
+        for bag_key in ("equipment", "inventory"):
+            bag = actor.get(bag_key)
+            if not isinstance(bag, list):
+                continue
+            for item in bag:
+                if not isinstance(item, Mapping):
+                    continue
+                item_name = str(item.get("name") or "").strip()
+                if not item_name:
+                    continue
+                slot = str(item.get("equipmentSlot") or item.get("slot") or "").strip().lower()
+                itype = str(item.get("type") or "").strip().lower()
+                equipped = item.get("equipped") is True or slot == "weapon"
+                if not equipped:
+                    continue
+                if slot == "weapon" or itype == "weapon":
+                    name = item_name
+                    wid = str(item.get("id") or item.get("recordId") or "").strip()
+                    break
+            if name:
+                break
+    if not name:
+        return {}
+    out = {"name": name}
+    if wid:
+        out["id"] = wid
+    if wtype:
+        out["type"] = wtype
+    return out
+
+
+def weapon_damage_flavor(weapon: Mapping[str, Any] | None) -> str:
+    """Map a known live weapon to a damage-style label. Empty if unknown — never invents."""
+    if not isinstance(weapon, Mapping):
+        return ""
+    name = str(weapon.get("name") or "").strip()
+    wid = str(weapon.get("id") or "").strip().lower()
+    wtype = str(weapon.get("type") or "").strip().lower()
+    blob = f"{name} {wid}".lower()
+    if not name and not wtype:
+        return ""
+    if any(
+        k in blob
+        for k in (
+            "flamer", "incinerator", "shishkebab", "firelance", "napalm", "flame",
+            "thermic", "blow torch", "blowtorch",
+        )
+    ):
+        return "flames / fire"
+    if wtype in ("unarmed_melee", "melee") or any(
+        k in blob
+        for k in (
+            "bat", "knife", "sword", "blade", "machete", "axe", "sledge", "hammer", "knuckle",
+            "gauntlet", "ripper", "spear", "pole", "cleaver", "baton", "unarmed", "fist", "melee",
+            "cattle prod", "power fist", "ballistic fist", "super sledge", "bumper sword",
+        )
+    ):
+        return "melee"
+    if wtype in ("energy",) or any(
+        k in blob for k in ("laser", "plasma", "pulse", "gauss", "aep7", "wattz", "holorifle", "recharger")
+    ):
+        return "energy weapons"
+    if wtype in ("launcher", "explosive") or any(
+        k in blob for k in ("missile", "grenade", "fat man", "mininuke", "mini nuke", "mine", "explosive")
+    ):
+        return "explosives"
+    if wtype in ("ballistic", "heavy") or any(
+        k in blob
+        for k in (
+            "pistol", "rifle", "shotgun", "smg", "carbine", "revolver", "10mm", "5.56", "5mm",
+            ".32", ".44", ".357", ".45", "bb gun", "sniper", "minigun", "gatling", "assault",
+            "combat shotgun", "hunting rifle", "railway", "anti-materiel", "trail carbine",
+            "cowboy repeater", "brush gun", "service rifle", "cowboy",
+        )
+    ):
+        return "gunfire / bullets"
+    if wtype == "heavy":
+        return "heavy weapons"
+    return "armed threat"
+
+
+def build_combat_situation_lines(
+    *,
+    player: Mapping[str, Any] | None = None,
+    participants: Sequence[Mapping[str, Any]] | None = None,
+    nearby_entities: Sequence[Any] | None = None,
+    player_identity: str = "",
+) -> List[str]:
+    """Truthful live combat grounding for the SAME ambient/pair conversation path.
+
+    Does not invent enemies. Uses only in_combat / hostile / combat_target / faction /
+    teammate / disposition flags already present on IPC actors.
+    """
+    player = player if isinstance(player, Mapping) else {}
+    parts = [p for p in (participants or ()) if isinstance(p, Mapping)]
+    nearby = [e for e in (nearby_entities or ()) if isinstance(e, Mapping)]
+
+    def _flag(ent: Mapping[str, Any], *keys: str) -> bool:
+        return any(ent.get(k) is True for k in keys)
+
+    def _name(ent: Mapping[str, Any]) -> str:
+        return str(ent.get("name") or "").strip()
+
+    def _faction(ent: Mapping[str, Any]) -> str:
+        return str(ent.get("faction") or ent.get("primaryFaction") or "").strip()
+
+    scene_combat = _flag(player, "in_combat", "inCombat") or any(
+        _flag(p, "in_combat", "inCombat", "hostile") for p in parts
+    )
+    if not scene_combat:
+        # Nearby may confirm combat when participant rows lagged; only use listed speakers' refs.
+        part_keys = {
+            str(p.get("refId") or p.get("instance_id") or p.get("id") or "").strip().lower()
+            for p in parts
+        }
+        for ent in nearby:
+            key = str(ent.get("refId") or ent.get("instance_id") or ent.get("id") or "").strip().lower()
+            if key and key in part_keys and _flag(ent, "in_combat", "inCombat", "hostile"):
+                scene_combat = True
+                break
+    if not scene_combat:
+        return []
+
+    p_name = str(player.get("name") or "").strip() or "the player"
+    identity = str(player_identity or "").strip()
+    player_facs: List[str] = []
+    raw_facs = player.get("factions") or []
+    if isinstance(raw_facs, list):
+        for fac in raw_facs[:4]:
+            if isinstance(fac, Mapping):
+                fn = str(fac.get("name") or fac.get("id") or "").strip()
+            else:
+                fn = str(fac or "").strip()
+            if fn:
+                player_facs.append(fn)
+    lines: List[str] = [
+        "## Live combat situation (truthful telemetry — do not invent enemies)",
+        f"- The player character in this firefight is {p_name}."
+        + (f" {identity}" if identity else ""),
+        f"- Identity lock: {p_name} is the player — never call {p_name} a raider, crewmate, gang-mate, "
+        "or faction buddy of the speakers unless live telemetry explicitly lists matching teammate/faction ally flags.",
+    ]
+    if player_facs:
+        lines.append("- Player factions on record: " + ", ".join(player_facs) + ".")
+    if _flag(player, "in_combat", "inCombat"):
+        ct = str(player.get("combat_target") or "").strip()
+        lines.append(
+            f"- {p_name} is in combat"
+            + (f" with {ct}" if ct else "")
+            + "."
+        )
+
+    player_weapon = live_equipped_weapon(player)
+    if player_weapon:
+        flavor = weapon_damage_flavor(player_weapon)
+        wline = f"- {p_name}'s live equipped weapon: {player_weapon['name']}"
+        if flavor:
+            wline += f" ({flavor})"
+        wline += "."
+        lines.append(wline)
+        if flavor:
+            lines.append(
+                f"- Hurt/threat style from {p_name}: {flavor}. Speakers who are fighting {p_name} may react to "
+                f"that real threat (gunshots, flames, melee impacts, etc.) — only from this live weapon, "
+                "never invent another weapon or damage type."
+            )
+
+    fighting_player: List[str] = []
+    allies_of_player: List[str] = []
+    in_fight: List[str] = []
+    not_enemies: List[str] = []
+    for p in parts:
+        name = _name(p)
+        if not name:
+            continue
+        fac = _faction(p)
+        label = f"{name}" + (f" ({fac})" if fac else "")
+        if _flag(p, "in_combat", "inCombat"):
+            in_fight.append(label)
+        if _flag(p, "is_teammate") or str(p.get("is_teammate") or "").lower() in ("1", "true"):
+            allies_of_player.append(label)
+        if _flag(p, "hostile") or p.get("combat_target_is_player") is True:
+            fighting_player.append(label)
+            ct = str(p.get("combat_target") or p_name).strip()
+            lines.append(f"- {name} is hostile and fighting {ct}.")
+        elif _flag(p, "in_combat", "inCombat"):
+            ct = str(p.get("combat_target") or "").strip()
+            if ct:
+                lines.append(f"- {name} is in combat with {ct}.")
+            else:
+                lines.append(f"- {name} is in combat (exact target not reported).")
+        else:
+            not_enemies.append(label)
+
+    if fighting_player:
+        lines.append(
+            "- Enemy to the player right now: " + ", ".join(fighting_player) + "."
+        )
+        lines.append(
+            f"- When speakers say he/him/that man/bastard about the threat, they mean {p_name} "
+            f"(the player), not a raider ally. Name {p_name} when a clear threat line helps."
+        )
+    if allies_of_player:
+        lines.append(
+            "- Ally of the player: " + ", ".join(allies_of_player) + "."
+        )
+    # Same-faction combatants who are not player teammates are allies to each other.
+    by_fac: dict[str, List[str]] = {}
+    for p in parts:
+        name = _name(p)
+        fac = _faction(p).lower()
+        if name and fac and _flag(p, "in_combat", "inCombat", "hostile"):
+            by_fac.setdefault(fac, []).append(name)
+    for fac, names in by_fac.items():
+        if len(names) >= 2:
+            lines.append(
+                f"- Allies to each other (same faction '{fac}', fighting together): "
+                + ", ".join(names)
+                + ". They are NOT allies of the player unless listed above."
+            )
+    if not_enemies:
+        lines.append(
+            "- Not an enemy in this exchange (not flagged hostile to the player): "
+            + ", ".join(not_enemies)
+            + "."
+        )
+
+    def _entity_dead(ent: Mapping[str, Any]) -> bool:
+        if _flag(ent, "is_dead", "isDead", "dead") or ent.get("alive") is False:
+            return True
+        t = str(ent.get("type") or ent.get("entityType") or ent.get("entity_type") or "").strip().lower()
+        return "dead" in t or "corpse" in t
+
+    part_keys = {
+        str(p.get("refId") or p.get("instance_id") or p.get("id") or "").strip().lower()
+        for p in parts
+        if str(p.get("refId") or p.get("instance_id") or p.get("id") or "").strip()
+    }
+    part_facs = {_faction(p).lower() for p in parts if _faction(p)}
+    part_classes = {
+        str(p.get("class") or "").strip().lower()
+        for p in parts
+        if str(p.get("class") or "").strip()
+    }
+    fallen_allies: List[str] = []
+    other_corpses: List[str] = []
+    seen_dead: set[str] = set()
+    for ent in nearby:
+        if not _entity_dead(ent):
+            continue
+        name = _name(ent)
+        if not name:
+            continue
+        key = str(ent.get("refId") or ent.get("instance_id") or ent.get("id") or "").strip().lower()
+        dedupe = key or name.lower()
+        if dedupe in seen_dead or (key and key in part_keys):
+            continue
+        seen_dead.add(dedupe)
+        e_fac = _faction(ent).lower()
+        e_class = str(ent.get("class") or "").strip().lower()
+        same_side = bool(
+            (e_fac and e_fac in part_facs)
+            or (e_class and e_class in part_classes)
+            or (
+                fighting_player
+                and not _flag(ent, "is_teammate")
+                and name.lower() != p_name.lower()
+            )
+        )
+        if same_side:
+            fallen_allies.append(name)
+        else:
+            other_corpses.append(name)
+    if fallen_allies:
+        lines.append(
+            "- Fallen allies / dead comrades nearby (by name — do not invent others): "
+            + ", ".join(fallen_allies[:4])
+            + "."
+        )
+        lines.append(
+            "- Ally-down reaction: at least one brief line should acknowledge a named fallen ally "
+            "(shock, anger, grief, or callout). Do not ignore them. Do not invent extra deaths."
+        )
+    elif other_corpses:
+        lines.append(
+            "- Dead bodies nearby (not confirmed same-side allies): "
+            + ", ".join(other_corpses[:4])
+            + ". Mention only if relevant; do not invent other deaths."
+        )
+
+    # Living same-side allies nearby (not speakers, not corpses) for alone-vs-crew awareness.
+    living_allies: List[str] = []
+    seen_living: set[str] = set()
+    for ent in nearby:
+        if _entity_dead(ent):
+            continue
+        name = _name(ent)
+        if not name or name.lower() == p_name.lower():
+            continue
+        key = str(ent.get("refId") or ent.get("instance_id") or ent.get("id") or "").strip().lower()
+        if key and key in part_keys:
+            continue
+        dedupe = key or name.lower()
+        if dedupe in seen_living:
+            continue
+        e_fac = _faction(ent).lower()
+        e_class = str(ent.get("class") or "").strip().lower()
+        if (e_fac and e_fac in part_facs) or (e_class and e_class in part_classes):
+            seen_living.add(dedupe)
+            living_allies.append(name)
+
+    speaker_labels = [_name(p) for p in parts if _name(p)]
+    alone_now = len(speaker_labels) <= 1 and not living_allies
+    threat = ""
+    if player_weapon:
+        threat = weapon_damage_flavor(player_weapon) or player_weapon.get("name") or ""
+
+    lines += [
+        "## Self-awareness (truthful live only — speakers know their own situation)",
+        "- Who I am: "
+        + (", ".join(speaker_labels) if speaker_labels else "the speaker")
+        + (
+            " ("
+            + ", ".join(sorted({_faction(p) or str(p.get('class') or '').strip() for p in parts if _name(p)}))
+            + ")"
+            if any((_faction(p) or p.get("class")) for p in parts)
+            else ""
+        )
+        + ".",
+        "- Living allies with me now: "
+        + (
+            ", ".join(living_allies[:4])
+            if living_allies
+            else ("none — I am alone with my immediate cast" if alone_now else "only the listed speakers")
+        )
+        + ".",
+        "- Am I alone now?: "
+        + (
+            "YES — crew dead or gone; react to that."
+            if (alone_now or (fallen_allies and not living_allies))
+            else "NO — living allies are present."
+        ),
+        "- Who just died (named fallen allies only): "
+        + (", ".join(fallen_allies[:4]) if fallen_allies else "none listed in live telemetry")
+        + ".",
+        f"- Who I'm fighting: {p_name} (the player)"
+        + (" — hostile firefight." if fighting_player else ".")
+        + f" Never call {p_name} a raider ally or invent a 'friend' of {p_name}.",
+        "- What they're hitting with: "
+        + (threat if threat else "not reported — do not invent a weapon or damage type")
+        + ".",
+    ]
+    if fighting_player:
+        gun_name = (
+            str(player_weapon.get("name") or "").strip()
+            if player_weapon
+            else ""
+        ) or "gun"
+        weapon_bit = (
+            f"{p_name}'s live weapon ({gun_name})"
+            if player_weapon and gun_name != "gun"
+            else f"any weapon listed on {p_name}"
+        )
+        lines += [
+            f"- Weapon ownership: {weapon_bit} belongs to the PLAYER ENEMY. Speakers may flinch, curse, "
+            f"or call out being shot by it — they must NEVER claim it as theirs, NEVER tell an ally to "
+            f"'keep blasting that {gun_name}', and NEVER coach {p_name} to keep firing.",
+            f"- Addressee lock vs {p_name}: hostile speakers talk AT/ABOUT {p_name} as an enemy "
+            f"(threats, insults, kill-callouts; warn each other about {p_name}) — NEVER like a squadmate. "
+            f"Ban ally-coaching the player enemy "
+            f"('keep your head down', 'watch your six', 'cover me', 'keep blasting', 'stay with me'). "
+            f"Never treat {p_name} as friendly fire support.",
+            "- Ally orders only: 'get your head down / keep firing at <enemy>' is allowed only when "
+            "addressing a living same-side ally listed above, with the enemy clearly named as the player "
+            f"({p_name}) or 'him/her' meaning {p_name}.",
+            f"- Role-gated hostility vs {p_name}: match faction/class/personality. "
+            "Raiders, Powder Gangers, Fiends, slavers, and hostile scum lean mean—rage, bloodlust, "
+            "bodily-harm threats, and swearing that fits (want to hurt or kill the player). "
+            "Townsfolk, neutrals, friendlies, and upright types stay in character: firm, scared, wary, "
+            "or disciplined under fire—not cartoon cannibal threats. Never sanitize rough roles into "
+            "PG travelogue mid-gunfight; never force every NPC into psycho bloodlust.",
+            "- Voice & swearing: swear where that character would; do not force a curse into every line. "
+            "Do not invent props; ground lines in the live weapon, named fallen allies, and listed cast only.",
+        ]
+    # Rough personal state if exposed (never invent wounds).
+    for p in parts:
+        nm = _name(p)
+        if not nm:
+            continue
+        bits: List[str] = []
+        if _flag(p, "in_combat", "inCombat", "hostile"):
+            bits.append("in combat")
+        stats = p.get("stats") if isinstance(p.get("stats"), Mapping) else {}
+        hp = stats.get("health") if isinstance(stats, Mapping) else None
+        if isinstance(hp, Mapping) and hp.get("current") is not None:
+            try:
+                cur = float(hp.get("current"))
+                bits.append(f"health ~{int(cur)}")
+            except (TypeError, ValueError):
+                pass
+        if bits:
+            lines.append(f"- Live state for {nm}: " + ", ".join(bits) + " (do not invent injuries beyond this).")
+
+    lines.append(
+        "- Ban inventing third parties, 'someone's friend', Vault-kid friends, shadows mysticism, or unseen gangs "
+        "when live fight/corpses exist. Prefer grief/anger/revenge about named fallen allies and the real player threat."
+    )
+    lines.append(
+        "- Practical combat: keep this same overheard conversation going. Speakers answer each other "
+        "(real back-and-forth), fight-aware but natural — vary cadence; not every line a scream/flank template. "
+        "If the player is their enemy, threats and callouts fit the speaker's role (vicious for rough hostiles; "
+        "scared/firm for civilians). Never invent extra enemies, props, gangs, or targets. Never drift into "
+        "chore/sick/crew-health/quota/caps/afterlife errands while combat is live. Never go silent."
+    )
+    return lines
 
 
 def build_listen_scene_prompt(
@@ -1247,23 +1896,78 @@ def build_listen_scene_prompt(
     stealth_context: str | None = None,
     participant_relationships: str | None = None,
     player_identity: str = "",
+    combat_lines: bool = False,
+    nearby_entities: Sequence[Any] | None = None,
+    participants: Sequence[Mapping[str, Any]] | None = None,
+    player_data: Mapping[str, Any] | None = None,
 ) -> str:
     """Lean, prefix-friendly Mojave Wasteland prompt for overheard and radiant NPC scenes."""
+    # Ambient models share one cast prompt. Unwitnessed player journal/global
+    # chronicle and unscoped keyword lore cannot be partitioned per speaker.
+    # Keep them out; verified live scene and scoped participant facts remain.
+    action_log, quest_log, db_ref_entries, custom_lore_entries = {}, {}, [], []
     names = [str(name).strip() for name in (npc_names or ()) if str(name).strip()][: LISTEN_LIMITS["participants"]]
     solo = len(names) == 1
 
-    # Static prefix first so local llama-server KV cache stays hot across listen turns.
-    out: List[str] = list(LISTEN_SOLO_RULES if solo else LISTEN_MULTI_RULES)
+    # Same ambient/pair conversation path always. Combat is grounding in context, not a mode switch.
+    opening = LISTEN_SOLO_RULES if solo else LISTEN_MULTI_RULES
+    opening = tuple(opening) + (
+        "- PLACE & ROLE: The talk must fit where they are (the Location) and who they are (the role after each "
+        "name). A guard on watch talks about the gate, the town, the watch and trouble nearby; a merchant about "
+        "stock and customers. Mention only places, people and factions named in this prompt. Never move the scene "
+        "elsewhere, never name distant regions, and never invent shipments, marches, deals or plots. Anyone not "
+        "listed as a speaker, including whoever the player is looking at, is not the subject unless recent events involve them. Do NOT default to money, prices or debts; vary the subject. Speak TO each other: say 'you', never talk about the person you are addressing in the third person, and use first names only. Overheard NPCs do not know the player is listening: never name or mention the player.",
+    )
+    out: List[str] = list(opening)
+
+    combat_block = build_combat_situation_lines(
+        player=player_data,
+        participants=participants,
+        nearby_entities=nearby_entities,
+        player_identity=player_identity,
+    )
+    if combat_lines and not combat_block:
+        combat_block = [
+            "## Live combat situation (truthful telemetry — do not invent enemies)",
+            "- Live telemetry marks this scene as combat. Keep this same overheard conversation going.",
+            "- Speakers answer each other; fight-aware but natural. Never mislabel the player as a raider/crewmate.",
+            "- Never calm chore/sick/crew-health/mining/quota chat. Never invent enemies or props.",
+        ]
+    if combat_block:
+        out += ["", *combat_block]
 
     out += ["", "## Privacy & Perception"]
     stealth_clean = str(stealth_context or "").strip()
-    if stealth_clean:
+    if stealth_clean and not combat_block:
         out.append(stealth_clean)
+    elif stealth_clean and combat_block:
+        out.append(stealth_clean)
+        out.append(
+            "Combat overrides idle privacy: if speakers are fighting the player, they know the player is the threat."
+        )
+    elif combat_block:
+        out.append(
+            "Speakers are in an active fight. Address allies in the cast; treat the player as the enemy only when "
+            "live combat telemetry marks them hostile to the player."
+        )
     else:
         out.append(
             "Speakers believe they have complete privacy and focus exclusively on their own affairs. "
             "Do not address, greet, or notice an unseen listener."
         )
+    out += ["", "## What these speakers can know"]
+    out.append(
+        "- Use only line of sight, hearing, each speaker's own memories and explicitly shared observations. Never borrow another speaker's private memory, task or unseen experience. "
+        "If a speaker has no recorded familiarity with this place, especially a companion, do not give them hidden knowledge of it."
+    )
+    out.append(
+        "- Quest/journal context is background only: it never places an item in this room. "
+        "Visible clutter comes only from Allowed props below; never invent telemetry or furniture."
+    )
+    out += supplied_object_lines(nearby_entities)
+    truth = recorded_truth_lines(action_log, quest_log)
+    if truth:
+        out += ["", *truth]
 
     sheets = [
         _clip_block(sheet, LISTEN_LIMITS["sheet_chars"])
@@ -1277,7 +1981,7 @@ def build_listen_scene_prompt(
         out.extend(sheets)
 
     identity = str(player_identity or "").strip()
-    if identity:
+    if identity and not any(p in stealth_clean.upper() for p in ("STRICT PRIVACY", "EAVESDROP PRIVACY")) and (stealth_clean or combat_block):
         out += ["", "## The Player Character", identity]
 
     rel_text = _clip_block(participant_relationships, LISTEN_LIMITS["relationships_chars"])
@@ -1417,19 +2121,25 @@ _ROLE_CLASS_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("law", _words(r"guards?|sheriffs?|security|deputy|deputies|regulators?|soldiers?|troopers?|sentr(?:y|ies)|wardens?|officers?|paladins?|knights?|lancers?|squires?|initiates?")),
     ("commerce", _words(r"merchants?|traders?|vendors?|shopkeepers?|entrepreneurs?|bartenders?|barkeeps?|innkeepers?|caravan\w*|mechanics?|repairm[ae]n|scavengers?|brokers?")),
     ("arcane_clergy", _words(r"scientists?|doctors?|medics?|physicians?|scribes?|technicians?|engineers?|preachers?|confessors?|priests?|chemists?|scholars?|historians?|teachers?")),
-    ("underworld", _words(r"raiders?|slavers?|thie(?:f|ves)|smugglers?|bandits?|thugs?|outlaws?|chem dealers?|pushers?|cutthroats?|mercenar(?:y|ies)|mercs?|talon")),
-    ("martial", _words(r"warriors?|hunters?|gunners?|snipers?|scouts?|rangers?|survivalists?|bounty hunters?|brawlers?|soldier leaders?|soldierleaders?")),
+    # Kings before underworld so "Kings Gang Member" / kingsgangmember never fall into generic thug voice.
+    ("kings", _words(
+        r"kings ?gang ?members?|kings ?members?|kingsgangmembers?|kingsmembers?|greasers?|"
+        r"the kings|kings"
+    )),
+    ("underworld", _words(r"raiders?|slavers?|thie(?:f|ves)|smugglers?|bandits?|thugs?|outlaws?|chem dealers?|pushers?|cutthroats?|mercenar(?:y|ies)|mercs?|talon|fiends?|powder gangers?|omertas?")),
+    ("martial", _words(r"warriors?|hunters?|gunners?|snipers?|scouts?|rangers?|survivalists?|bounty hunters?|brawlers?|soldier leaders?|soldierleaders?|legionar(?:y|ies)|explorers?")),
     ("civic", _words(r"mayors?|nobles?|councilors?|clerks?|overseers?|stewards?|diplomats?|djs?|announcers?|socialites?|aristocrats?")),
     ("folk", _words(r"settlers?|farmers?|wastelanders?|laborers?|workers?|servants?|slaves?|beggars?|vagrants?|drifters?|dwellers?|kids?|children|residents?|citizens?")),
 )
 
 _ROLE_FACTION_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
-    ("law", _words(r"brotherhood of steel|brotherhood|regulators?|megaton|rivet city security|tenpenny security|vault security")),
-    ("underworld", _words(r"raiders?|slavers?|paradise falls|talon company|talon")),
-    ("arcane_clergy", _words(r"children of atom|church of atom|rivet city science|science team|project purity")),
-    ("commerce", _words(r"caravans?|crow|crazy wolfgang|lucky harith|doc hoff|merchants?")),
-    ("martial", _words(r"outcasts?|enclave|lyons'? pride|chinese remnant")),
-    ("civic", _words(r"tenpenny tower|rivet city council|underworld|vault 101")),
+    ("law", _words(r"ncr|new california republic|brotherhood of steel|brotherhood|desert rangers?|vault security|securitrons?")),
+    ("kings", _words(r"the kings|kings")),
+    ("underworld", _words(r"raiders?|fiends?|powder gangers?|omertas?|great khans?|vipers?|jackals?")),
+    ("arcane_clergy", _words(r"followers of the apocalypse|followers|think tank")),
+    ("commerce", _words(r"caravans?|crimson caravan|gun runners?|van graffs?|merchants?")),
+    ("martial", _words(r"caesar'?s? legion|the legion|legion|enclave|boomers")),
+    ("civic", _words(r"mr\.? house|house|the strip|vault 21")),
 )
 
 _CREATURE_SUBTYPE_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
@@ -1511,6 +2221,27 @@ _ROLE_PROFILES: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Advance research and medicine in {cell} without risking the people who depend on it.",
             "Tend the sick and the faithful, and preserve hard-won knowledge in {cell}.",
             "Restore pre-war technology, deepen scientific mastery, and safeguard rare records in {cell}.",
+        ),
+    },
+    "kings": {
+        "demeanors": (
+            "cool, greased-up, and casually protective of the neighborhood",
+            "smooth-talking with an Elvis drawl and a pompadour's confidence",
+            "street-loyal, swaggering, and quick with a grin or a warning",
+            "old-school greaser charm wrapped around a hard Freeside edge",
+            "easygoing until someone disrespects the King or the block",
+        ),
+        "preoccupations": (
+            "keeping Freeside's corners clear and watching for Strip muscle around {cell}",
+            "polishing the look, humming an old tune, and sizing up anyone who walks into {cell}",
+            "looking out for locals, shaking down troublemakers, and backing the King's word in {cell}",
+            "loitering with the boys, trading gossip, and keeping chems and thugs off their turf in {cell}",
+            "minding the Atomic Wrangler end of the street and making sure the King gets his due around {cell}",
+        ),
+        "goals": (
+            "Keep the King's peace in {cell}, protect Freeside folk who pay respect, and look sharp doing it.",
+            "Hold the block around {cell}, back the King without hesitation, and keep rival gangs from muscling in.",
+            "Stay loyal to the Kings in {cell}, keep the swagger honest, and make sure nobody forgets who runs this corner.",
         ),
     },
     "underworld": {
@@ -1675,6 +2406,11 @@ _CREATURE_PROFILES: Dict[str, Dict[str, Tuple[str, ...]]] = {
 
 
 def _classify_baseline_role(class_name: str, faction: str) -> str:
+    # Specialty factions (Kings greasers, etc.) beat generic class buckets like settler/citizen/thug.
+    if faction:
+        for role, pattern in _ROLE_FACTION_PATTERNS:
+            if role == "kings" and pattern.search(faction):
+                return role
     for role, pattern in _ROLE_CLASS_PATTERNS:
         if pattern.search(class_name):
             return role

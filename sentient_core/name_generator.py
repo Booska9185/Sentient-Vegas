@@ -58,6 +58,10 @@ GENERIC_ACTOR_NAMES: frozenset[str] = frozenset({
     "chineseremnantsargeant", "crimsondragoon", "strike team grenadier", "striketeamgrenadier", "striketeaminfantryman",
     "striketeammissileunit", "raiderfighter", "slavefighter", "wastelandcaptive", "wastelandjunkie", "watercaravandriver",
     "testsubject", "usedfordialogueonly", "dlc05testnpc", "testliz",
+    "kingsgangmember", "kingsmember", "omertathug", "omertaboss", "omertacapper", "omertachemdealer",
+    "vipersgangmember", "jackalsgangmember", "fiend", "fiendgunner", "fiendwasteland", "ncrprisonguard",
+    "ncrsoldier", "ncrvet", "ncrcaptain", "ncrranger", "ncrheavytroop", "legionexplorer", "legionary",
+    "legionveteran", "legiondecimator", "greatkhan", "greatkhanpusher", "drifter", "traveler",
 })
 
 _GENERIC_CREATURE_SPECIES: frozenset[str] = frozenset({
@@ -198,6 +202,10 @@ def is_generic_actor_name(name: str, *, db_count: int = 0, entity_type: str = ""
         return True
     if " the " not in lowered and " of " not in lowered and "'s " not in lowered:
         if any(lowered.endswith(suffix) for suffix in _GENERIC_ROLE_SUFFIXES):
+            return True
+        if lowered.endswith(" member") and any(tok in lowered for tok in ("gang", "king", "family", "crew")):
+            return True
+        if any(tok in lowered for tok in ("gang member", " thug", " ganger", " chem addict", " pimp")):
             return True
     trimmed, changed = lowered, True
     while changed:
